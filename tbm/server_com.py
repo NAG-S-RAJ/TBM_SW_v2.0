@@ -9,60 +9,9 @@ import time
 import urllib3
 import hashlib
 import os
-import socket
-import re
-import subprocess
+from pathlib import Path
 from .sgw_com import transfer_firmware_to_sgw
-
-# ============================================================
-# RASPBERRY PI DEVICE ID / VIN GENERATION
-# ============================================================
-
-def get_device_id():
-    """
-    Get a unique device identifier for Raspberry Pi.
-    Prefer Raspberry Pi product UUID if available.
-    Otherwise use /etc/machine-id.
-    """
-
-    if os.name == "nt":
-        try:
-            return subprocess.check_output(
-                ["powershell", "-Command", "(Get-CimInstance Win32_ComputerSystemProduct).UUID"],
-                text=True,
-            ).strip() or socket.gethostname()
-        except (OSError, subprocess.SubprocessError):
-            return socket.gethostname()
-
-    # Try product UUID
-    uuid_path = "/sys/class/dmi/id/product_uuid"
-
-    try:
-        if os.path.exists(uuid_path):
-            with open(uuid_path, "r") as f:
-                device_id = f.read().strip()
-
-            if device_id:
-                return device_id
-
-    except Exception:
-        pass
-
-    # Fallback to machine-id
-    machine_id_path = "/etc/machine-id"
-
-    try:
-        with open(machine_id_path, "r") as f:
-            device_id = f.read().strip()
-
-        if device_id:
-            return device_id
-
-    except Exception:
-        pass
-
-    # Final fallback
-    return socket.gethostname()
+from .manifest_decoder import HW_FIELDS, SW_FIELDS, ManifestField, decode_manifest
 
 
 # ============================================================
@@ -71,35 +20,67 @@ def get_device_id():
 
 AUTH_SECRET = "FOTA_DEMO_SECRET"
 
-SERVER_WS = "wss://fota-server-v2-0.onrender.com/ws"
+SERVER_WS = "wss://fota-server-v3-0.onrender.com/ws"
 
 DOWNLOAD_DIR = r"C:\FirmwareFiles" if os.name == "nt" else "/home/admin/Downloads"
 monitor = None
 VIN = ""
 transfer_enabled = True
+manifests_ready = threading.Event()
+decoded_manifests: dict[str, dict[str, ManifestField]] = {}
 
 approved = False
 rejected = False
 
 def initialize(client_monitor, simulate_transfer=False):
-    """Bind the monitor and construct a stable platform-specific VIN before connecting."""
-    global monitor, VIN, transfer_enabled
+    """Start a fresh manifest-gated session without a generated vehicle identity."""
+    global monitor, VIN, transfer_enabled, approved, rejected
 
     monitor = client_monitor
     # Simulation preserves cloud campaign flow but deliberately skips physical SGW transfer.
     transfer_enabled = not simulate_transfer
-    hostname = re.sub(r"[^A-Z0-9]", "", socket.gethostname().upper())
-    device_id = get_device_id()
-    device_id_clean = re.sub(r"[^A-Z0-9]", "", device_id.upper())
-    suffix_length = 4 if os.name == "nt" else 8  # Keep the VIN suffix convention for each device platform.
-    VIN = f"VH_{hostname}_{device_id_clean[-suffix_length:]}"
-    monitor.vin = VIN
+    VIN = ""
+    monitor.vin = ""
+    approved = rejected = False
+    manifests_ready.clear()
+    decoded_manifests.clear()
+    monitor.manifests = decoded_manifests
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    print("Device ID :", device_id)
-    print("VIN :", VIN)
+    monitor.log("TBM", "Waiting for SGW HW then SW manifests before connecting to the server")
     print("SERVER_WS =", SERVER_WS)
     print("DOWNLOAD_DIR =", DOWNLOAD_DIR)
+
+
+def receive_manifest(name: str, path: Path) -> None:
+    """Validate a newly received file; publish identity only after both decode."""
+    global VIN
+
+    expected = "hw-manifest" if not decoded_manifests else "sw-manifest"
+    if manifests_ready.is_set() or name != expected:
+        raise ValueError(f"Unexpected {name}; expected {expected} before registration")
+    fields = HW_FIELDS if name == "hw-manifest" else SW_FIELDS
+    decoded = decode_manifest(path, fields)
+    if name == "hw-manifest":
+        vin = decoded["vin"]["ansi"].rstrip("\x00 ")
+        if not vin or not vin.isascii() or not vin.isalnum():
+            raise ValueError("HW manifest VIN must contain nonempty ASCII letters and digits")
+    decoded_manifests[name] = decoded
+    monitor.log("TBM", f"Decoded {name}: {json.dumps(decoded, ensure_ascii=True)}")
+    if name == "sw-manifest":
+        VIN = decoded_manifests["hw-manifest"]["vin"]["ansi"].rstrip("\x00 ")
+        monitor.vin = VIN
+        monitor.log("TBM", f"Both SGW manifests decoded; registering with VIN {VIN}")
+        manifests_ready.set()
+
+
+def inventory_details() -> dict[str, ManifestField]:
+    return {
+        name: field
+        for manifest in decoded_manifests.values()
+        for name, field in manifest.items()
+        if name != "vin"
+    }
 
 
 # ============================================================
@@ -117,7 +98,8 @@ def heartbeat(ws):
                 ws.send(
                     json.dumps({
                         "type": "heartbeat",
-                        "vin": VIN
+                        "vin": VIN,
+                        "inventory": inventory_details(),
                     })
                 )
 
@@ -125,7 +107,7 @@ def heartbeat(ws):
 
             break
 
-        time.sleep(20)  # Server heartbeat cadence.
+        time.sleep(30)  # Server heartbeat cadence.
 
 
 # ============================================================
@@ -158,12 +140,16 @@ def calculate_sha256(filepath):
 
 def on_open(ws):
 
+    if not manifests_ready.is_set() or not VIN:
+        raise RuntimeError("Cannot register before both SGW manifests have decoded")
+
     print("\nVehicle Bootup")
 
     ws.send(
         json.dumps({
             "type": "register_request",
-            "vin": VIN
+            "vin": VIN,
+            "inventory": inventory_details(),
         })
     )
 
@@ -275,13 +261,14 @@ def on_message(ws, message, campaign_worker=False):
     # REJECTED
     # --------------------------------------------------------
 
-    elif msg_type == "rejected":
+    elif msg_type in ("rejected", "registration_error"):
 
         rejected = True
         approved = False
 
         print(
-            "\nConnection rejected"
+            "\nConnection rejected:",
+            data.get("message", msg_type)
         )
 
         ws.close()
@@ -321,6 +308,18 @@ def on_message(ws, message, campaign_worker=False):
             "Target ECU :",
             target_ecu
         )
+
+        if "package_name" in data:
+            package_name = data["package_name"]
+            if not isinstance(package_name, str) or not package_name.strip() or target_ecu not in ("SGW", "SPAAK", "BOTH"):
+                raise ValueError("Package campaigns require a folder name and SGW, SPAAK, or BOTH target")
+            print("Package folder :", package_name)
+            print("Acknowledging receipt only; no download or flashing.")
+            ws.send(json.dumps({
+                "type": "campaign_ack", "vin": VIN, "campaign_id": campaign_id,
+                "package_name": package_name
+            }))
+            return
 
         # ----------------------------------------------------
         # CAMPAIGN ACK
@@ -639,6 +638,12 @@ def connection_loop():
     """Reconnect the cloud WebSocket until the monitor requests shutdown."""
 
     global approved, rejected
+
+    while not monitor.stop_event.is_set():
+        if manifests_ready.wait(0.2):
+            break
+    if monitor.stop_event.is_set():
+        return
 
     while not monitor.stop_event.is_set():
 

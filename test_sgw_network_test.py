@@ -252,6 +252,8 @@ class DiagnosticTests(unittest.TestCase):
         writing = threading.Event()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        existing = Path(directory.name) / "hw-manifest.bin"
+        existing.write_bytes(b"previous complete manifest")
         responder = sgw_responder.SgwResponder(
             Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
             sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
@@ -270,7 +272,8 @@ class DiagnosticTests(unittest.TestCase):
                     client.sendall(b"incomplete")
                     self.assertTrue(writing.wait(3))
                     responder.stop()
-                self.assertEqual(list(Path(directory.name).iterdir()), [])
+                self.assertEqual(list(Path(directory.name).iterdir()), [existing])
+                self.assertEqual(existing.read_bytes(), b"previous complete manifest")
             finally:
                 responder.stop()
 
@@ -301,11 +304,15 @@ class DiagnosticTests(unittest.TestCase):
         reports = []
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        existing = Path(directory.name) / "hw-manifest.bin"
+        existing.write_bytes(b"previous complete manifest")
+        callback = Mock()
         responder = sgw_responder.SgwResponder(
             reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
             sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+            on_file_received=callback,
         )
-        with patch.object(sgw_responder.os, "link", side_effect=OSError("save failed")):
+        with patch.object(sgw_responder.os, "replace", side_effect=OSError("save failed")):
             responder.start()
             try:
                 with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
@@ -314,7 +321,10 @@ class DiagnosticTests(unittest.TestCase):
                     client.shutdown(socket.SHUT_WR)
                     self.assertEqual(client.recv(1), b"")
                 self.assertTrue(any("ERROR TCP file reception failed: save failed" in item for item in reports))
-                self.assertEqual(list(Path(directory.name).iterdir()), [])
+                self.assertEqual(list(Path(directory.name).iterdir()), [existing])
+                self.assertEqual(existing.read_bytes(), b"previous complete manifest")
+                self.assertEqual(responder.files_received, 0)
+                callback.assert_not_called()
             finally:
                 responder.stop()
 
@@ -479,6 +489,40 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertNotIn("secret=value", messages)
             finally:
                 responder.stop()
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is required for loopback TLS")
+    def test_tbm_tls_manifest_receiver_publishes_only_after_peer_closes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=localhost", "-keyout", "key.pem", "-out", "cert.pem"],
+                cwd=directory, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            received = threading.Event()
+            callback = Mock(side_effect=lambda *_: received.set())
+            responder = sgw_responder.SgwResponder(
+                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                dns_port=0, tcp_port=0, cert=str(Path(directory) / "cert.pem"),
+                key=str(Path(directory) / "key.pem"), receive_dir=directory,
+                on_file_received=callback,
+            )
+            with patch.object(responder, "_restore_network_services"):
+                responder.start()
+                try:
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    context.check_hostname = False
+                    context.verify_mode = ssl.CERT_NONE
+                    with socket.create_connection(responder.listener.getsockname(), timeout=3) as raw:
+                        with context.wrap_socket(raw, server_hostname="localhost") as client:
+                            client.sendall(b"\x00binary manifest\xcb")
+                            self.assertFalse(received.wait(0.1))
+                            client.unwrap().close()
+                    self.assertTrue(received.wait(3))
+                    name, path = callback.call_args.args
+                    self.assertEqual(name, "hw-manifest")
+                    self.assertEqual(path.read_bytes(), b"\x00binary manifest\xcb")
+                finally:
+                    responder.stop()
 
     @unittest.skipUnless(shutil.which("openssl"), "openssl is required for loopback TLS")
     def test_tbm_responder_requires_client_certificate_when_configured(self):
@@ -839,7 +883,7 @@ class DiagnosticTests(unittest.TestCase):
             self.skipTest(f"Tk display unavailable: {error}")
         root.withdraw()
         monitor = SimpleNamespace(
-            name="TBM", vin="TESTVIN", stop_event=threading.Event(),
+            name="TBM", vin="", stop_event=threading.Event(),
             view_queue=queue.Queue(), capture_processes=[], server_connected=False,
             approved=False, sgw_packets=0, started_at=tbm_monitor.datetime.datetime.now(),
         )
@@ -873,12 +917,14 @@ class DiagnosticTests(unittest.TestCase):
             metric_0 = find("metric_0")
             self.assertIsNotNone(metric_0, "metric_0 (server state) not found")
             self.assertIn("Disconnected", metric_0.cget("text"))
+            monitor.vin = "MANIFESTVIN"
             monitor.approved = True
             monitor.server_connected = True
             monitor.sgw_packets = 42
             monitor.capture_processes = [Mock(poll=Mock(return_value=None))]
 
         def check_updated():
+            self.assertEqual(root.title(), "TBM Monitor - MANIFESTVIN")
             self.assertIn("Approved", find("metric_0").cget("text"))
             self.assertIn("Running", find("metric_1").cget("text"))
             self.assertIn("42", find("metric_2").cget("text"))
@@ -909,7 +955,7 @@ class DiagnosticTests(unittest.TestCase):
             with patch.object(tk, "Tk", return_value=root), \
                     patch.object(root, "mainloop", side_effect=run_steps), \
                     patch.object(tbm_monitor, "WINDOW_MAX_LINES", 10):
-                tbm_monitor.TbmMonitor._run_window(monitor, threading.Event())
+                tbm_monitor.TbmMonitor._run_window(monitor, threading.Event(), Mock())
         finally:
             root.destroy()
         if failures:
@@ -996,19 +1042,29 @@ class DiagnosticTests(unittest.TestCase):
                     fchown.assert_called_once_with(output.fileno(), 123, 456)
                 chown.assert_called_once_with(folder, 123, 456)
 
-    def test_master_starts_tbm_without_sgw_diagnostic(self):
+    def test_master_starts_manifest_receiver_by_default(self):
         monitor = Mock()
+        monitor.shutdown_callbacks = []
+        responder = Mock()
         with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
                 patch.object(server_com, "initialize") as initialize, \
+                patch.object(sgw_responder, "SgwResponder", return_value=responder) as create, \
                 patch.dict(sys.modules, {"sgw_network_test": None}):
             launcher.main(["--mode", "ethernet"])
         initialize.assert_called_once_with(monitor, simulate_transfer=False)
+        responder.start.assert_called_once()
+        self.assertIs(create.call_args.kwargs["on_file_received"], server_com.receive_manifest)
+        self.assertIsNone(create.call_args.kwargs["capture"])
         monitor.run.assert_called_once_with(server_com.connection_loop)
 
-    def test_master_rejects_responder_options_without_enabling_it(self):
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-            launcher.main(["--endpoint-ip", "10.187.104.92"])
-        self.assertEqual(error.exception.code, 2)
+    def test_master_accepts_receiver_options_without_legacy_flag(self):
+        monitor = Mock()
+        monitor.shutdown_callbacks = []
+        with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
+                patch.object(server_com, "initialize"), \
+                patch.object(sgw_responder, "SgwResponder") as create:
+            self.assertEqual(launcher.main(["--endpoint-ip", "127.0.0.1"]), 0)
+        self.assertEqual(create.call_args.kwargs["endpoint_ip"], "127.0.0.1")
 
     def test_master_starts_independent_tbm_responder(self):
         monitor = Mock()
@@ -1128,33 +1184,157 @@ class DiagnosticTests(unittest.TestCase):
         monitor.run.assert_not_called()
         self.assertIn("address unavailable", monitor.log.call_args.args[1])
 
-    def test_master_linux_mode_simulates_transfer(self):
+    def test_master_simulation_modes_require_manifest_receiver(self):
+        for mode in ("linux", "windows"):
+            with self.subTest(mode=mode):
+                monitor = Mock()
+                monitor.shutdown_callbacks = []
+                with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
+                        patch.object(server_com, "initialize") as initialize, \
+                        patch.object(sgw_responder, "SgwResponder") as create:
+                    launcher.main(["--mode", mode])
+                initialize.assert_called_once_with(monitor, simulate_transfer=True)
+                self.assertIs(create.call_args.kwargs["on_file_received"], server_com.receive_manifest)
+
+    def test_initialization_clears_previous_manifest_identity_in_all_modes(self):
+        for simulation in (False, True):
+            with self.subTest(simulate_transfer=simulation):
+                monitor = Mock(vin="OLDVIN")
+                server_com.VIN = "OLDVIN"
+                server_com.decoded_manifests["old"] = {}
+                server_com.manifests_ready.set()
+                with patch.object(server_com.os, "makedirs"):
+                    server_com.initialize(monitor, simulate_transfer=simulation)
+                self.assertEqual(server_com.VIN, "")
+                self.assertEqual(monitor.vin, "")
+                self.assertFalse(server_com.manifests_ready.is_set())
+                self.assertEqual(server_com.decoded_manifests, {})
+                self.assertEqual(server_com.transfer_enabled, not simulation)
+
+    def test_manifest_tcp_pair_gates_server_registration_and_uses_received_vin(self):
+        from tbm.manifest_decoder import HW_FIELDS, SW_FIELDS
+
+        heartbeat = server_com.heartbeat
+        vin = "1C4RJKEN8XS997025TF1230018P00010"
+        hw = bytearray(b"*" * 106)
+        hw[6:38] = vin.encode("ascii")
+        hw[43:45] = b"\x00\xcb"
+        hw[45:60] = b"TF1230018P00010"
+        sw = b"*" * 96 + b"0\x00W\x00    "
+        connected = threading.Event()
+        stopped = threading.Event()
         monitor = Mock()
-        with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
-                patch.object(server_com, "initialize") as initialize:
-            launcher.main(["--mode", "linux"])
-        initialize.assert_called_once_with(monitor, simulate_transfer=True)
+        monitor.stop_event = stopped
+        ws = Mock()
 
-    def test_device_identity_preserves_linux_vin(self):
-        monitor = SimpleNamespace(vin="")
-        with patch.object(server_com.os, "name", "posix"), \
-                patch.object(server_com.os, "makedirs"), \
-                patch.object(server_com.socket, "gethostname", return_value="FOTA-POC"), \
-                patch.object(server_com, "get_device_id", return_value="0c9b5199d0294ce6ba2bc131bf6eeaf3"), \
-                patch.object(server_com.urllib3, "disable_warnings"):
-            server_com.initialize(monitor)
-        self.assertEqual(monitor.vin, "VH_FOTAPOC_BF6EEAF3")
+        def connect(*args, **kwargs):
+            connected.set()
+            return ws
 
-    def test_device_identity_preserves_windows_vin(self):
-        monitor = SimpleNamespace(vin="")
-        with patch.object(server_com.os, "name", "nt"), \
+        def run_socket(**kwargs):
+            server_com.on_open(ws)
+            stopped.set()
+
+        monitor.create_websocket.side_effect = connect
+        ws.run_forever.side_effect = run_socket
+        with tempfile.TemporaryDirectory() as directory, \
                 patch.object(server_com.os, "makedirs"), \
-                patch.object(server_com.socket, "gethostname", return_value="veh-pc"), \
-                patch.object(server_com.subprocess, "check_output",
-                             return_value="12345678-1234-1234-1234-12345678abcd\n"), \
-                patch.object(server_com.urllib3, "disable_warnings"):
+                patch.object(server_com, "heartbeat"):
             server_com.initialize(monitor, simulate_transfer=True)
-        self.assertEqual(monitor.vin, "VH_VEHPC_ABCD")
+            responder = sgw_responder.SgwResponder(
+                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                dns_port=0, tcp_port=0, receive_dir=directory,
+                on_file_received=server_com.receive_manifest,
+            )
+            # Old files must not be used to unlock a new session.
+            (Path(directory) / "hw-manifest.bin").write_bytes(b"old HW manifest")
+            (Path(directory) / "sw-manifest.bin").write_bytes(b"old SW manifest")
+            worker = threading.Thread(target=server_com.connection_loop)
+            responder.start()
+            worker.start()
+            try:
+                def send(content):
+                    with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
+                        client.settimeout(3)
+                        client.sendall(content)
+                        client.shutdown(socket.SHUT_WR)
+                        self.assertEqual(client.recv(1), b"")
+
+                self.assertFalse(connected.wait(0.1))
+                send(b"")  # Empty and malformed HW transfers cannot consume the HW slot.
+                send(b"too short")
+                self.assertEqual(responder.files_received, 0)
+                invalid_vin = bytearray(hw)
+                invalid_vin[6:38] = b" " * 32
+                send(invalid_vin)
+                self.assertEqual(responder.files_received, 0)
+                send(hw)
+                self.assertEqual(responder.files_received, 1)
+                self.assertEqual(monitor.vin, "")
+                self.assertFalse(connected.wait(0.1))
+                send(b"short sw")
+                self.assertEqual(responder.files_received, 1)
+                self.assertFalse(connected.is_set())
+                send(sw)
+                self.assertTrue(connected.wait(3))
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(responder.files_received, 2)
+                self.assertEqual(monitor.vin, vin)
+                self.assertEqual(server_com.VIN, vin)
+                self.assertEqual((Path(directory) / "hw-manifest.bin").read_bytes(), hw)
+                self.assertEqual((Path(directory) / "sw-manifest.bin").read_bytes(), sw)
+                self.assertEqual(
+                    {path.name for path in Path(directory).iterdir()},
+                    {"hw-manifest.bin", "sw-manifest.bin"},
+                )
+                self.assertEqual(set(monitor.manifests["hw-manifest"]), {f[0] for f in HW_FIELDS})
+                self.assertEqual(set(monitor.manifests["sw-manifest"]), {f[0] for f in SW_FIELDS})
+                ws.send.assert_called_once()
+                registration = json.loads(ws.send.call_args.args[0])
+                self.assertEqual(registration["type"], "register_request")
+                self.assertEqual(registration["vin"], vin)
+                expected_inventory = {
+                    name: field for manifest in monitor.manifests.values()
+                    for name, field in manifest.items() if name != "vin"
+                }
+                self.assertEqual(registration["inventory"], expected_inventory)
+                self.assertEqual(registration["inventory"]["ecu_id"]["ansi"], "\x00\xcb")
+                self.assertEqual(registration["inventory"]["proxi_model_yr"]["ansi"], "0\x00W\x00    ")
+                class EndHeartbeatCheck(Exception):
+                    pass
+                with patch.object(server_com, "approved", True), \
+                        patch.object(server_com.time, "sleep", side_effect=EndHeartbeatCheck) as sleep:
+                    with self.assertRaises(EndHeartbeatCheck):
+                        heartbeat(ws)
+                    sleep.assert_called_once_with(30)
+                self.assertEqual(json.loads(ws.send.call_args.args[0]), {
+                    "type": "heartbeat", "vin": vin, "inventory": expected_inventory,
+                })
+            finally:
+                stopped.set()
+                worker.join(3)
+                responder.stop()
+
+    def test_stopping_while_waiting_for_manifests_never_connects(self):
+        monitor = Mock()
+        monitor.stop_event = threading.Event()
+        with patch.object(server_com.os, "makedirs"):
+            server_com.initialize(monitor)
+        worker = threading.Thread(target=server_com.connection_loop)
+        worker.start()
+        monitor.stop_event.set()
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        monitor.create_websocket.assert_not_called()
+
+    def test_registration_callback_rejects_missing_manifests(self):
+        with patch.object(server_com, "VIN", ""), \
+                patch.object(server_com, "manifests_ready", threading.Event()):
+            ws = Mock()
+            with self.assertRaisesRegex(RuntimeError, "both SGW manifests"):
+                server_com.on_open(ws)
+            ws.send.assert_not_called()
 
     def test_server_authentication_challenge_response(self):
         ws = Mock()
@@ -1184,6 +1364,25 @@ class DiagnosticTests(unittest.TestCase):
                 result = sgw_com.transfer_firmware_to_sgw(firmware)
             self.assertEqual(result["status"], "received")
             response.raise_for_status.assert_called_once()
+
+    def test_package_campaign_acknowledges_name_without_download_or_flashing(self):
+        for target in ("SGW", "SPAAK", "BOTH"):
+            with self.subTest(target=target):
+                campaign = {
+                    "type": "campaign", "campaign_id": "package-1", "campaign_name": "Package receipt",
+                    "target_ecu": target, "package_name": "SGW_SPAAK_Package"
+                }
+                ws = Mock()
+                with patch.object(server_com, "VIN", "VH_TEST"), \
+                        patch.object(server_com.campaign_control, "download") as download, \
+                        patch.object(server_com, "transfer_firmware_to_sgw") as transfer:
+                    server_com.on_message(ws, json.dumps(campaign), campaign_worker=True)
+                download.assert_not_called()
+                transfer.assert_not_called()
+                self.assertEqual([json.loads(call.args[0]) for call in ws.send.call_args_list], [{
+                    "type": "campaign_ack", "vin": "VH_TEST", "campaign_id": "package-1",
+                    "package_name": "SGW_SPAAK_Package"
+                }])
 
     def test_campaign_verifies_and_transfers_firmware(self):
         content = b"verified firmware"

@@ -86,7 +86,7 @@ def main(argv=None):
     parser.add_argument("--skip-network-setup", action="store_true",
                         help="skip automatic Raspberry Pi SGW network configuration")
     parser.add_argument("--sgw-responder", "--sgw-network", dest="sgw_responder", action="store_true",
-                        help="start TBM DNS and TCP file receiver on an isolated lab network")
+                        help="enable a separate tcpdump capture; manifest receiver is always enabled")
     parser.add_argument("--local-ip", type=ipaddress.IPv4Address,
                         help="TBM DNS listener address (default: 192.168.4.35)")
     parser.add_argument("--answer-ip", type=ipaddress.IPv4Address,
@@ -132,10 +132,6 @@ def main(argv=None):
             return 1
     if args.doip_ip:
         parser.error("--doip-ip requires --mode doip-check")
-    if args.sgw_responder and args.mode != "ethernet":
-        parser.error("--sgw-responder requires ethernet mode")
-    if not args.sgw_responder and any(network_options):
-        parser.error("SGW responder options require --sgw-responder")
     if bool(args.cert) != bool(args.key):
         parser.error("--cert and --key must be provided together")
     if args.client_ca and not args.cert:
@@ -158,43 +154,43 @@ def main(argv=None):
 
     monitor = TbmMonitor("TBM")
     server_com.initialize(monitor, simulate_transfer=args.simulate_transfer or args.mode != "ethernet")
-    responder = None
-    if args.sgw_responder:
-        try:
-            from tbm.sgw_responder import ANSWER_IP, DNS_IP, DNS_TTL, SGW_IP, TCP_PORT, SgwResponder
+    try:
+        from tbm.sgw_responder import ANSWER_IP, DNS_IP, DNS_TTL, SGW_IP, TCP_PORT, SgwResponder
 
-            if args.capture:
-                capture = args.capture
-            else:
-                ensure_output_dir(LOG_DIR)
-                capture = LOG_DIR / f"sgw-network-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.pcap"
-            responder = SgwResponder(
-                lambda message: monitor.log("SGW", message),
-                dns_ip=str(args.local_ip or DNS_IP),
-                answer_ip=str(args.answer_ip or ANSWER_IP),
-                endpoint_ip=str(args.endpoint_ip or args.answer_ip or ANSWER_IP),
-                sgw_ip=str(args.sgw_ip or SGW_IP),
-                tcp_port=args.tls_port if args.tls_port is not None else TCP_PORT,
-                hostname=hostname, records=records, ttl=args.dns_ttl if args.dns_ttl is not None else DNS_TTL,
-                cert=args.cert, key=args.key, client_ca=args.client_ca,
-                listen_mapping=args.listen_mapping, interface=args.interface or "eth0",
-                capture=capture, probe=args.probe, receive_dir=MANIFEST_DIR,
-            )
-            responder.start()
-            monitor.shutdown_callbacks.append(responder.stop)
-        except (ImportError, OSError, ValueError) as exc:
-            monitor.log("TBM", f"ERROR SGW responder failed to start: {exc}")
-            try:
-                for path in monitor.save_default():
-                    print("Saved:", path)
-            except (OSError, ValueError) as save_error:
-                monitor.log("TBM", f"ERROR saving startup log: {save_error}")
-            return 1
+        if args.capture:
+            capture = args.capture
+        elif args.sgw_responder:
+            ensure_output_dir(LOG_DIR)
+            capture = LOG_DIR / f"sgw-network-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.pcap"
+        else:
+            capture = None
+        responder = SgwResponder(
+            lambda message: monitor.log("SGW", message),
+            dns_ip=str(args.local_ip or DNS_IP),
+            answer_ip=str(args.answer_ip or ANSWER_IP),
+            endpoint_ip=str(args.endpoint_ip or args.answer_ip or ANSWER_IP),
+            sgw_ip=str(args.sgw_ip or SGW_IP),
+            tcp_port=args.tls_port if args.tls_port is not None else TCP_PORT,
+            hostname=hostname, records=records, ttl=args.dns_ttl if args.dns_ttl is not None else DNS_TTL,
+            cert=args.cert, key=args.key, client_ca=args.client_ca,
+            listen_mapping=args.listen_mapping, interface=args.interface or "eth0",
+            capture=capture, probe=args.probe, receive_dir=MANIFEST_DIR,
+            on_file_received=server_com.receive_manifest,
+        )
+        responder.start()
+        monitor.shutdown_callbacks.append(responder.stop)
+    except (ImportError, OSError, ValueError) as exc:
+        monitor.log("TBM", f"ERROR SGW responder failed to start: {exc}")
+        try:
+            for path in monitor.save_default():
+                print("Saved:", path)
+        except (OSError, ValueError) as save_error:
+            monitor.log("TBM", f"ERROR saving startup log: {save_error}")
+        return 1
     try:
         monitor.run(server_com.connection_loop)
     finally:
-        if responder is not None:
-            responder.stop()
+        responder.stop()
     return 0
 
 

@@ -56,7 +56,7 @@ class SgwResponder:
                  sgw_ip=SGW_IP, dns_port=53, tcp_port=TCP_PORT, hostname=HOSTNAME,
                  records=None, ttl=DNS_TTL, cert=None, key=None, client_ca=None,
                  listen_mapping=False, mapping_port=2100, interface="eth0", capture=None, probe=False,
-                 receive_dir=None):
+                 receive_dir=None, on_file_received=None):
         self.report = report
         self.dns_ip = dns_ip
         self.answer_ip = answer_ip
@@ -76,7 +76,9 @@ class SgwResponder:
         self.capture = Path(capture) if capture is not None else None
         self.probe = probe
         self.receive_dir = Path(receive_dir) if receive_dir is not None else MANIFEST_DIR
-        self.files_received = 0  # Track received files for hw-manifest vs sw-manifest
+        self.files_received = 0
+        self.on_file_received = on_file_received
+        self.receive_lock = threading.Lock()
         self.capture_process = None
         self.capture_worker = None
         self.probe_worker = None
@@ -240,7 +242,12 @@ class SgwResponder:
                         active.do_handshake()
                         self.report(f"TLS established from {peer[0]}:{peer[1]}: {active.version()}, "
                                     f"cipher={active.cipher()[0]}, ALPN={active.selected_alpn_protocol()}")
-                        self._observe_http(active)
+                        if self.on_file_received is not None:
+                            self._receive_file(active)
+                            if not self.stop_event.is_set():
+                                active.unwrap().close()
+                        else:
+                            self._observe_http(active)
                     return
                 self.report(f"TCP 3-way handshake complete with {peer[0]}:{peer[1]}; waiting for file")
                 self._receive_file(connection)
@@ -254,6 +261,18 @@ class SgwResponder:
                 self.connections.discard(active)
 
     def _receive_file(self, connection):
+        if not self.receive_lock.acquire(blocking=False):
+            self.report("ERROR concurrent manifest transfer rejected; send HW then SW sequentially")
+            return
+        try:
+            if self.on_file_received is not None and self.files_received >= 2:
+                self.report("SGW manifest pair already received; ignoring additional connection")
+                return
+            self._receive_one_file(connection)
+        finally:
+            self.receive_lock.release()
+
+    def _receive_one_file(self, connection):
         connection.settimeout(1)
         temporary_path = None
         try:
@@ -266,9 +285,7 @@ class SgwResponder:
                     if not self.stop_event.is_set():
                         self.report("TCP peer closed without sending file data")
                     return
-                # Determine file name based on file count
-                self.files_received += 1
-                if self.files_received == 1:
+                if self.files_received == 0:
                     file_name = "hw-manifest"
                 else:
                     file_name = "sw-manifest"
@@ -293,8 +310,11 @@ class SgwResponder:
                             break
                     if self.stop_event.is_set():
                         return
-                final_path = temporary_path.with_stem(file_name).with_suffix(".bin")
-                os.link(temporary_path, final_path)
+                final_path = self.receive_dir / f"{file_name}.bin"
+                os.replace(temporary_path, final_path)
+                if self.on_file_received is not None:
+                    self.on_file_received(file_name, final_path)
+                self.files_received += 1
                 self.report(f"TCP file received [{file_name}]: {final_path} ({size} bytes); no acknowledgement sent")
                 return
         finally:

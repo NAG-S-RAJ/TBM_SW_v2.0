@@ -759,6 +759,7 @@ class TbmMonitor:
         query.trace_add("write", schedule_redraw)
 
         def poll():
+            root.title(f"TBM Monitor - {self.vin or self.name}")
             nonlocal visible_count
             if stop_requested.is_set():
                 exit_monitor()
