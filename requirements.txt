@@ -3,4 +3,3 @@ urllib3
 websocket-client
 websockets
 doipclient
-dnslib

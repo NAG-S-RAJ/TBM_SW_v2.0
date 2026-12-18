@@ -13,6 +13,13 @@ class CampaignStopped(Exception):
     pass
 
 
+class CampaignError(Exception):
+    def __init__(self, code, message, retryable=False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
 class CampaignSocket:
     """Guard worker sends and checks with the campaign's stop event."""
 
@@ -41,10 +48,15 @@ class CampaignControl:
         with self.lock:
             # Claim the single worker slot before starting a thread to avoid overlapping campaigns.
             if self.active is not None:
+                if self.active[0] == campaign_id:
+                    print("Duplicate campaign ignored:", campaign_id)
+                    return
                 websocket.send(json.dumps({
                     "type": "campaign_failed",
                     "campaign_id": campaign_id,
-                    "reason": "Another campaign is still active on this vehicle"
+                    "attempt_id": data.get("attempt_id"),
+                    "reason": "Another campaign is active", "error_code": "VEHICLE_BUSY",
+                    "retryable": True, "recovery_required": False
                 }))
                 return
             stop_event = threading.Event()
@@ -62,10 +74,13 @@ class CampaignControl:
                         websocket.send(json.dumps({
                             "type": "campaign_failed",
                             "campaign_id": campaign_id,
-                            "reason": str(error)
+                            "attempt_id": data.get("attempt_id"),
+                            "reason": str(error)[:300],
+                            "error_code": getattr(error, "code", "TBM_INTERNAL_ERROR"),
+                            "retryable": getattr(error, "retryable", False),
                         }))
-                    except Exception:
-                        pass
+                    except (OSError, RuntimeError) as send_error:
+                        print("ERROR reporting campaign failure:", campaign_id, str(send_error)[:200])
             finally:
                 with self.lock:
                     if self.active == (campaign_id, stop_event):

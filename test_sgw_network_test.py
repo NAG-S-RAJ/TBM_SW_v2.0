@@ -1,4 +1,4 @@
-"""Loopback tests for the TBM's DNS, TCP/TLS observation, DoIP, and campaign paths."""
+"""Loopback tests for TBM TCP/TLS observation, DoIP, and campaign paths."""
 
 import contextlib
 import hashlib
@@ -18,8 +18,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from dnslib import DNSRecord, RCODE
-from dnslib.server import DNSLogger, DNSServer
 from doipclient import DoIPClient
 from doipclient.client import Parser
 from doipclient.messages import VehicleIdentificationRequest, VehicleIdentificationResponse
@@ -54,6 +52,7 @@ class DiagnosticTests(unittest.TestCase):
             return ""
 
         with patch.object(network_setup.os, "geteuid", return_value=0, create=True), \
+                patch.object(network_setup.subprocess, "run", return_value=SimpleNamespace(returncode=0)), \
                 patch.object(network_setup, "_run", side_effect=run):
             network_setup.configure_network(Mock())
             modify = next(i for i, call in enumerate(commands) if call[:3] == ("nmcli", "connection", "modify"))
@@ -74,7 +73,7 @@ class DiagnosticTests(unittest.TestCase):
                 patch.object(network_setup, "_run", return_value="Other connection") as run:
             with self.assertRaisesRegex(RuntimeError, "refusing to replace"):
                 network_setup.configure_network(Mock())
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_count, 2)
 
     def test_network_setup_rejects_gateway_route(self):
         with patch.object(network_setup.os, "geteuid", return_value=0, create=True), \
@@ -93,6 +92,20 @@ class DiagnosticTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "requires sudo"):
                 network_setup.configure_network(Mock())
             run.assert_not_called()
+
+    def test_network_failure_restores_only_the_selected_profile(self):
+        with patch.object(network_setup.os, "geteuid", return_value=0, create=True), \
+                patch.object(network_setup, "_run", return_value=network_setup.PROFILE) as run, \
+                patch.object(network_setup, "_profile_value", side_effect=["auto", "", "old-mac"]), \
+                patch.object(network_setup, "_live_configuration_matches", return_value=True), \
+                patch.object(network_setup, "_ip_data", return_value={"dev": "eth0", "gateway": "gateway"}):
+            with self.assertRaisesRegex(RuntimeError, "not directly routed"):
+                network_setup.configure_network(Mock())
+        changes = [call.args for call in run.call_args_list if call.args[:3] == ("nmcli", "connection", "modify")]
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(changes[-1][-6:], ("ipv4.method", "auto", "ipv4.addresses", "",
+                                           "802-3-ethernet.cloned-mac-address", "old-mac"))
+        self.assertFalse(any(call.args[:3] == ("ip", "neigh", "replace") for call in run.call_args_list))
 
     def test_launcher_skips_or_rejects_conflicting_network_setup(self):
         args = SimpleNamespace(skip_network_setup=True, local_ip="192.168.4.99", sgw_ip=None)
@@ -134,77 +147,64 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(sgw_decoder.decode_application(b"\x16\x03\x03\x00\x04\x02", 443, 48909, "TCP"),
                          "HTTPS")
 
-    def test_tbm_dns_responder_matches_sample_without_standalone(self):
-        resolver = sgw_responder.SgwDNSResolver("10.187.104.92", Mock())
-        query = DNSRecord.question(sgw_responder.HOSTNAME, "A")
-        query.header.id = 0x9359
-        with patch.dict(sys.modules, {"sgw_network_test": None}):
-            response = DNSRecord.parse(resolver.resolve(query, None).pack())
-        self.assertEqual(response.header.id, 0x9359)
-        self.assertEqual(response.header.bitmap, 0x8180)
-        self.assertEqual(str(response.rr[0].rdata), "10.187.104.92")
-        self.assertEqual(response.rr[0].ttl, 300)
+    def test_launchers_reject_removed_dns_options(self):
+        for main in (launcher.main, diagnostic.main):
+            for arguments in (["--hostname", "cert.example.com"], ["--answer-ip", "127.0.0.1"],
+                              ["--record", "ota.example.com=127.0.0.1"],
+                              ["--dns-ttl", "300"], ["--sample-dns-flags"]):
+                with self.subTest(main=main.__module__, arguments=arguments), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    main(arguments)
+                self.assertEqual(error.exception.code, 2)
 
-    def test_tbm_dns_responder_refuses_unconfigured_host(self):
-        resolver = sgw_responder.SgwDNSResolver("10.187.104.92", Mock())
-        response = resolver.resolve(DNSRecord.question("other.example", "A"), None)
-        self.assertEqual(response.header.rcode, RCODE.REFUSED)
-        self.assertEqual(response.rr, [])
+    def test_network_setup_does_not_manage_dns_services_or_processes(self):
+        with patch.object(network_setup.os, "geteuid", return_value=0, create=True), \
+                patch.object(network_setup, "_run", return_value="Other profile"), \
+                patch.object(network_setup.subprocess, "run") as run:
+            with self.assertRaises(RuntimeError):
+                network_setup.configure_network(Mock())
+            run.assert_not_called()
 
-    def test_tbm_dns_responder_supports_additional_records_and_ttl(self):
-        resolver = sgw_responder.SgwDNSResolver(
-            "10.187.104.92", Mock(), records={"testota.globalfota.fcagsdp.com": "10.189.126.7"}, ttl=60,
-        )
-        response = resolver.resolve(DNSRecord.question("testota.globalfota.fcagsdp.com", "A"), None)
-        self.assertEqual(str(response.rr[0].rdata), "10.189.126.7")
-        self.assertEqual(response.rr[0].ttl, 60)
-
-    def test_tbm_responder_binds_default_tcp_port(self):
-        responder = sgw_responder.SgwResponder(Mock(), endpoint_ip="127.0.0.1")
+    def test_tbm_responder_binds_sgw_configured_target_address_and_port(self):
+        responder = sgw_responder.SgwResponder(Mock())
         with patch.object(sgw_responder.socket, "socket") as create_socket, \
-                patch.object(sgw_responder, "DNSServer"), \
+                patch.object(sgw_responder.subprocess, "run") as run, \
                 patch.object(sgw_responder.threading, "Thread"):
             responder.start()
             try:
-                create_socket.return_value.bind.assert_called_once_with(("127.0.0.1", 5000))
+                create_socket.return_value.bind.assert_called_once_with(("192.168.4.35", 5000))
+                create_socket.assert_called_once_with(socket.AF_INET, socket.SOCK_STREAM)
             finally:
                 responder.stop()
+            run.assert_not_called()
 
-    def test_tbm_responder_dns_and_tcp_over_loopback(self):
+    def test_manifest_bounds_preserve_previous_complete_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            previous = Path(root) / "hw-manifest.bin"
+            previous.write_bytes(b"previous")
+            receiver = sgw_responder.SgwResponder(Mock(), receive_dir=root, on_file_received=Mock())
+            connection = Mock()
+            connection.recv.return_value = b"oversized"
+            with patch.object(sgw_responder, "MAX_MANIFEST_BYTES", 4), self.assertRaises(ValueError):
+                receiver._receive_one_file(connection)
+            self.assertEqual(previous.read_bytes(), b"previous")
+            self.assertEqual(list(Path(root).glob("*.part")), [])
+            with patch.object(sgw_responder.time, "monotonic", side_effect=[0, 61]), self.assertRaises(TimeoutError):
+                receiver._receive_one_file(connection)
+            self.assertEqual(receiver.files_received, 0)
+            receiver.on_file_received.assert_not_called()
+
+    def test_tbm_responder_tcp_over_loopback(self):
         reports = []
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         responder = sgw_responder.SgwResponder(
-            reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+            reports.append, local_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", tcp_port=0, receive_dir=directory.name,
         )
-        with patch.dict(sys.modules, {"sgw_network_test": None}):
+        with patch.dict(sys.modules, {"sgw_network_test": None, "dnslib": None, "dnslib.server": None}):
             responder.start()
             try:
-                dns_address = responder.dns_servers[0].server.server_address
-                query = DNSRecord.question(sgw_responder.HOSTNAME, "A")
-                query.header.id = 0x9359
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-                    client.settimeout(3)
-                    client.sendto(query.pack(), dns_address)
-                    packet, source = client.recvfrom(4096)
-                response = DNSRecord.parse(packet)
-                self.assertEqual(source, dns_address)
-                self.assertEqual(response.header.id, 0x9359)
-                self.assertEqual(response.header.bitmap, 0x8180)
-                self.assertEqual(str(response.rr[0].rdata), "10.187.104.92")
-                self.assertEqual(response.rr[0].ttl, 300)
-
-                dns_tcp_address = responder.dns_servers[1].server.server_address
-                with socket.create_connection(dns_tcp_address, timeout=3) as client:
-                    payload = query.pack()
-                    client.sendall(len(payload).to_bytes(2, "big") + payload)
-                    with client.makefile("rb") as stream:
-                        length = int.from_bytes(stream.read(2), "big")
-                        tcp_response = DNSRecord.parse(stream.read(length))
-                self.assertEqual(tcp_response.header.id, 0x9359)
-                self.assertEqual(str(tcp_response.rr[0].rdata), "10.187.104.92")
-
                 with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
                     client.settimeout(3)
                     client.sendall(b"firmware data")
@@ -217,7 +217,6 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(files[0].read_bytes(), b"firmware data")
             finally:
                 responder.stop()
-        self.assertFalse(responder.dns_servers)
         self.assertEqual(responder.listener.fileno(), -1)
 
     def test_tbm_tcp_receiver_waits_and_preserves_binary_across_timeouts(self):
@@ -225,8 +224,8 @@ class DiagnosticTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         responder = sgw_responder.SgwResponder(
-            reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+            reports.append, local_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", tcp_port=0, receive_dir=directory.name,
         )
         responder.start()
         try:
@@ -255,8 +254,8 @@ class DiagnosticTests(unittest.TestCase):
         existing = Path(directory.name) / "hw-manifest.bin"
         existing.write_bytes(b"previous complete manifest")
         responder = sgw_responder.SgwResponder(
-            Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+            Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", tcp_port=0, receive_dir=directory.name,
         )
         original = sgw_responder.tempfile.NamedTemporaryFile
 
@@ -281,8 +280,8 @@ class DiagnosticTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         responder = sgw_responder.SgwResponder(
-            Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+            Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", tcp_port=0, receive_dir=directory.name,
         )
         responder.start()
         try:
@@ -308,8 +307,8 @@ class DiagnosticTests(unittest.TestCase):
         existing.write_bytes(b"previous complete manifest")
         callback = Mock()
         responder = sgw_responder.SgwResponder(
-            reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+            reports.append, local_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", tcp_port=0, receive_dir=directory.name,
             on_file_received=callback,
         )
         with patch.object(sgw_responder.os, "replace", side_effect=OSError("save failed")):
@@ -328,25 +327,25 @@ class DiagnosticTests(unittest.TestCase):
             finally:
                 responder.stop()
 
-    def test_tbm_responder_closes_listener_if_dns_bind_fails(self):
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+    def test_tbm_responder_closes_listener_if_tcp_bind_fails(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
             occupied.bind(("127.0.0.1", 0))
+            occupied.listen(1)
             responder = sgw_responder.SgwResponder(
-                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-                dns_port=occupied.getsockname()[1], tcp_port=0,
+                Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+                tcp_port=occupied.getsockname()[1],
             )
             with self.assertRaises(OSError):
                 responder.start()
         self.assertEqual(responder.listener.fileno(), -1)
-        self.assertFalse(responder.dns_servers)
 
     def test_tbm_responder_does_not_overwrite_existing_capture(self):
         with tempfile.TemporaryDirectory() as directory:
             capture = Path(directory) / "capture.pcap"
             capture.write_bytes(b"existing")
             responder = sgw_responder.SgwResponder(
-                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-                dns_port=0, tcp_port=0, capture=capture,
+                Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+                tcp_port=0, capture=capture,
             )
             with patch.object(sgw_responder.shutil, "which", return_value="tcpdump"), \
                     patch.object(sgw_responder.subprocess, "Popen") as launch, \
@@ -371,8 +370,8 @@ class DiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             capture = Path(directory) / "capture.pcap"
             responder = sgw_responder.SgwResponder(
-                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
-                dns_port=0, tcp_port=0, interface="eth-test", capture=capture,
+                Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                tcp_port=0, interface="eth-test", capture=capture,
             )
             with patch.object(sgw_responder.shutil, "which", return_value="tcpdump"), \
                     patch.object(sgw_responder.subprocess, "Popen", return_value=process) as launch:
@@ -403,7 +402,7 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_tbm_responder_runs_probes_only_when_requested(self):
         responder = sgw_responder.SgwResponder(
-            Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", dns_port=0, tcp_port=0, probe=True,
+            Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1", tcp_port=0, probe=True,
         )
         with patch.object(responder, "_probe_port") as probe:
             responder.start()
@@ -415,7 +414,7 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_tbm_probe_binds_configured_source_address(self):
         reports = []
-        responder = sgw_responder.SgwResponder(reports.append, dns_ip="192.168.4.35")
+        responder = sgw_responder.SgwResponder(reports.append, local_ip="192.168.4.35")
         with patch.object(sgw_responder.socket, "create_connection") as connection:
             responder._probe_port(13400)
         connection.assert_called_once_with(("192.168.4.112", 13400), timeout=3,
@@ -430,8 +429,8 @@ class DiagnosticTests(unittest.TestCase):
                 connected.set()
 
         responder = sgw_responder.SgwResponder(
-            report, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0,
+            report, local_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", tcp_port=0,
         )
         responder.start()
         try:
@@ -446,8 +445,8 @@ class DiagnosticTests(unittest.TestCase):
     def test_tbm_mapping_listener_observes_data(self):
         reports = []
         responder = sgw_responder.SgwResponder(
-            reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
-            dns_port=0, tcp_port=0, listen_mapping=True, mapping_port=0,
+            reports.append, local_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+            tcp_port=0, listen_mapping=True, mapping_port=0,
         )
         responder.start()
         try:
@@ -469,8 +468,8 @@ class DiagnosticTests(unittest.TestCase):
             )
             reports = []
             responder = sgw_responder.SgwResponder(
-                reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
-                dns_port=0, tcp_port=0, cert=str(Path(directory) / "cert.pem"),
+                reports.append, local_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                tcp_port=0, cert=str(Path(directory) / "cert.pem"),
                 key=str(Path(directory) / "key.pem"),
             )
             responder.start()
@@ -501,12 +500,12 @@ class DiagnosticTests(unittest.TestCase):
             received = threading.Event()
             callback = Mock(side_effect=lambda *_: received.set())
             responder = sgw_responder.SgwResponder(
-                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
-                dns_port=0, tcp_port=0, cert=str(Path(directory) / "cert.pem"),
+                Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                tcp_port=0, cert=str(Path(directory) / "cert.pem"),
                 key=str(Path(directory) / "key.pem"), receive_dir=directory,
                 on_file_received=callback,
             )
-            with patch.object(responder, "_restore_network_services"):
+            with patch.dict(sys.modules, {"dnslib": None, "dnslib.server": None}):
                 responder.start()
                 try:
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -535,8 +534,8 @@ class DiagnosticTests(unittest.TestCase):
             cert = str(Path(directory) / "cert.pem")
             key = str(Path(directory) / "key.pem")
             responder = sgw_responder.SgwResponder(
-                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
-                dns_port=0, tcp_port=0, cert=cert, key=key, client_ca=cert,
+                Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                tcp_port=0, cert=cert, key=key, client_ca=cert,
             )
             responder.start()
             try:
@@ -577,13 +576,7 @@ class DiagnosticTests(unittest.TestCase):
             result = subprocess.run([sys.executable, "-I", str(script), "--help"],
                                     cwd=directory, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("--hostname", result.stdout)
-
-    def test_dns_name_validation(self):
-        self.assertEqual(diagnostic.dns_name("Cert.Example.COM."), "cert.example.com")
-        for name in ("", "bad/name", "-bad.example", "bad..example", "bad*.example"):
-            with self.subTest(name=name), self.assertRaises(Exception):
-                diagnostic.dns_name(name)
+        self.assertIn("--local-ip", result.stdout)
 
     def test_probe_connects_to_requested_port(self):
         listener = diagnostic.create_listener("127.0.0.1", 0)
@@ -649,10 +642,10 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_tcp_only_rejects_tls_certificate_options(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            diagnostic.main(["--hostname", "cert.example.com", "--tcp-only",
+            diagnostic.main(["--tcp-only",
                              "--cert", "server.crt", "--key", "server.key"])
 
-    def test_tcp_only_starts_with_integrated_dns_service(self):
+    def test_tcp_only_starts_without_dns_service(self):
         listener = diagnostic.create_listener("127.0.0.1", 0)
         listen_port = listener.getsockname()[1]
         stop = threading.Event()
@@ -672,12 +665,10 @@ class DiagnosticTests(unittest.TestCase):
                     patch.object(diagnostic.os, "geteuid", return_value=0, create=True), \
                     patch.object(diagnostic.shutil, "which", return_value="available"), \
                     patch.object(diagnostic.subprocess, "Popen") as launch, \
-                    patch("dnslib.server.DNSServer"), \
                     patch.object(diagnostic, "create_listener", return_value=listener) as create, \
                     patch.object(diagnostic, "log", side_effect=record):
                 launch.return_value.poll.return_value = None
-                arguments = ["--hostname", "cert.example.com", "--sample-dns-flags",
-                             "--tcp-only", "--endpoint-ip", "127.0.0.1", "--sgw-ip", "127.0.0.1",
+                arguments = ["--tcp-only", "--endpoint-ip", "127.0.0.1", "--sgw-ip", "127.0.0.1",
                              "--tls-port", str(listen_port), "--capture", str(capture)]
                 worker = threading.Thread(target=lambda: result.append(diagnostic.main(arguments, stop)))
                 worker.start()
@@ -693,6 +684,8 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
                 self.assertEqual(result, [0])
                 create.assert_called_once_with("127.0.0.1", listen_port)
+                self.assertEqual(launch.call_count, 1)
+                self.assertEqual(launch.call_args.args[0][0], "tcpdump")
 
     def test_doip_check_against_loopback_gateway(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -766,11 +759,11 @@ class DiagnosticTests(unittest.TestCase):
                     patch.object(diagnostic.shutil, "which", return_value="available"), \
                     patch.object(diagnostic.subprocess, "Popen") as launch, \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                diagnostic.main(["--hostname", "cert.example.com", "--capture", str(capture)])
+                diagnostic.main(["--capture", str(capture)])
             launch.assert_not_called()
             self.assertEqual(capture.read_bytes(), b"existing")
 
-    def test_dns_uses_exact_host_record(self):
+    def test_diagnostic_starts_only_packet_capture_without_dns(self):
         with tempfile.TemporaryDirectory() as directory:
             capture = Path(directory) / "capture.pcap"
             with patch.object(diagnostic.os, "name", "posix"), \
@@ -781,67 +774,10 @@ class DiagnosticTests(unittest.TestCase):
                     patch.object(diagnostic, "log"):
                 launch.return_value.poll.return_value = None
                 event.return_value.wait.side_effect = [False, True]
-                result = diagnostic.main(["--hostname", "cert.example.com", "--capture", str(capture)])
+                result = diagnostic.main(["--capture", str(capture)])
             self.assertEqual(result, 0)
-            dns_command = launch.call_args_list[1].args[0]
-            self.assertIn("--host-record=cert.example.com,192.168.4.35", dns_command)
-
-    def test_dns_answer_ip_is_configurable(self):
-        args = diagnostic.parser().parse_args([
-            "--hostname", "testota.globalfota.fcagsdp.com", "--answer-ip", "10.189.126.7"
-        ])
-        self.assertEqual(args.answer_ip, "10.189.126.7")
-        self.assertEqual(args.local_ip, "192.168.4.35")
-
-    def test_sample_dns_response_over_udp(self):
-        resolver = diagnostic.SampleDNSResolver({"testota.globalfota.fcagsdp.com": "10.189.126.7"}, 60)
-        server = DNSServer(resolver, address="127.0.0.1", port=0,
-                           logger=DNSLogger("error", prefix=False))
-        server.start_thread()
-        try:
-            query = DNSRecord.question("testota.globalfota.fcagsdp.com", "A")
-            query.header.id = 0x9f2b
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-                client.bind(("127.0.0.1", 0))
-                client.settimeout(3)
-                client.sendto(query.pack(), server.server.server_address)
-                packet, source = client.recvfrom(4096)
-            response = DNSRecord.parse(packet)
-            self.assertEqual(source, server.server.server_address)
-            self.assertEqual(response.header.id, 0x9f2b)
-            self.assertEqual(response.header.bitmap, 0x8180)
-            self.assertEqual(response.header.rcode, RCODE.NOERROR)
-            self.assertEqual(str(response.rr[0].rdata), "10.189.126.7")
-            self.assertEqual(response.rr[0].ttl, 60)
-        finally:
-            server.stop()
-            server.server.server_close()
-
-    def test_sample_dns_refuses_other_hostnames(self):
-        resolver = diagnostic.SampleDNSResolver({"testota.globalfota.fcagsdp.com": "10.189.126.7"}, 0)
-        response = resolver.resolve(DNSRecord.question("other.example", "A"), None)
-        self.assertEqual(response.header.rcode, RCODE.REFUSED)
-        self.assertEqual(response.rr, [])
-
-    def test_sample_dns_distinct_answers(self):
-        resolver = diagnostic.SampleDNSResolver({
-            "certmanager.stage.nafta.fcagsdp.com": "192.168.4.35",
-            "testota.globalfota.fcagsdp.com": "10.189.126.7",
-        }, 0)
-        for hostname, address in resolver.records.items():
-            response = resolver.resolve(DNSRecord.question(hostname, "A"), None)
-            self.assertEqual(str(response.rr[0].rdata), address)
-
-    def test_certmanager_reply_matches_reference_fields(self):
-        hostname = "certmanager.stage.nafta.fcagsdp.com"
-        resolver = diagnostic.SampleDNSResolver({hostname: "10.187.104.92"}, 300)
-        query = DNSRecord.question(hostname, "A")
-        query.header.id = 0x9359
-        response = DNSRecord.parse(resolver.resolve(query, None).pack())
-        self.assertEqual(response.header.id, 0x9359)
-        self.assertEqual(response.header.bitmap, 0x8180)
-        self.assertEqual(str(response.rr[0].rdata), "10.187.104.92")
-        self.assertEqual(response.rr[0].ttl, 300)
+            self.assertEqual(launch.call_count, 1)
+            self.assertEqual(launch.call_args.args[0][0], "tcpdump")
 
     def test_network_failure_does_not_stop_tbm(self):
         stop = threading.Event()
@@ -851,14 +787,13 @@ class DiagnosticTests(unittest.TestCase):
                     patch.object(diagnostic.os, "geteuid", return_value=0, create=True), \
                     patch.object(diagnostic.shutil, "which", return_value="available"), \
                     patch.object(diagnostic.subprocess, "Popen") as launch, \
-                    patch("dnslib.server.DNSServer", side_effect=OSError("port unavailable")), \
+                    patch.object(stop, "wait", return_value=False), \
                     patch.object(diagnostic, "log"):
-                launch.return_value.poll.return_value = None
-                result = diagnostic.main(["--hostname", "cert.example.com", "--sample-dns-flags",
-                                          "--capture", str(capture)], stop_event=stop)
+                launch.return_value.poll.return_value = 7
+                result = diagnostic.main(["--capture", str(capture)], stop_event=stop)
             self.assertEqual(result, 1)
             self.assertFalse(stop.is_set())
-            launch.return_value.terminate.assert_called_once()
+            launch.return_value.wait.assert_called_once()
 
     def test_monitor_stops_connection_and_capture(self):
         stop = threading.Event()
@@ -1055,16 +990,21 @@ class DiagnosticTests(unittest.TestCase):
         responder.start.assert_called_once()
         self.assertIs(create.call_args.kwargs["on_file_received"], server_com.receive_manifest)
         self.assertIsNone(create.call_args.kwargs["capture"])
+        self.assertEqual(create.call_args.kwargs["local_ip"], "192.168.4.35")
+        self.assertEqual(create.call_args.kwargs["endpoint_ip"], "192.168.4.35")
+        self.assertEqual(create.call_args.kwargs["tcp_port"], 5000)
         monitor.run.assert_called_once_with(server_com.connection_loop)
 
     def test_master_accepts_receiver_options_without_legacy_flag(self):
-        monitor = Mock()
-        monitor.shutdown_callbacks = []
-        with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
-                patch.object(server_com, "initialize"), \
-                patch.object(sgw_responder, "SgwResponder") as create:
-            self.assertEqual(launcher.main(["--endpoint-ip", "127.0.0.1"]), 0)
-        self.assertEqual(create.call_args.kwargs["endpoint_ip"], "127.0.0.1")
+        for option in ("--endpoint-ip", "--local-ip"):
+            with self.subTest(option=option):
+                monitor = Mock()
+                monitor.shutdown_callbacks = []
+                with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
+                        patch.object(server_com, "initialize"), \
+                        patch.object(sgw_responder, "SgwResponder") as create:
+                    self.assertEqual(launcher.main([option, "127.0.0.1"]), 0)
+                self.assertEqual(create.call_args.kwargs["endpoint_ip"], "127.0.0.1")
 
     def test_master_starts_independent_tbm_responder(self):
         monitor = Mock()
@@ -1078,7 +1018,6 @@ class DiagnosticTests(unittest.TestCase):
             result = launcher.main(["--sgw-network", "--tcp-only", "--endpoint-ip", "10.187.104.92"])
         self.assertEqual(result, 0)
         self.assertEqual(create.call_args.kwargs["endpoint_ip"], "10.187.104.92")
-        self.assertEqual(create.call_args.kwargs["answer_ip"], "10.187.104.92")
         self.assertEqual(create.call_args.kwargs["tcp_port"], 5000)
         self.assertEqual(create.call_args.kwargs["receive_dir"], launcher.MANIFEST_DIR)
         self.assertEqual(create.call_args.kwargs["capture"].parent, launcher.LOG_DIR)
@@ -1096,15 +1035,11 @@ class DiagnosticTests(unittest.TestCase):
                 patch.object(sgw_responder, "SgwResponder", return_value=responder) as create, \
                 patch.dict(sys.modules, {"sgw_network_test": None}):
             result = launcher.main([
-                "--sgw-network", "--hostname", "cert.example.com", "--record", "ota.example.com=10.1.2.3",
-                "--dns-ttl", "0", "--cert", "server.crt", "--key", "server.key", "--client-ca", "ca.crt",
+                "--sgw-network", "--cert", "server.crt", "--key", "server.key", "--client-ca", "ca.crt",
                 "--tls-port", "8443", "--listen-mapping", "--probe", "--interface", "eth1", "--capture", "lab.pcap",
             ])
         self.assertEqual(result, 0)
         options = create.call_args.kwargs
-        self.assertEqual(options["hostname"], "cert.example.com")
-        self.assertEqual(options["records"], {"ota.example.com": "10.1.2.3"})
-        self.assertEqual(options["ttl"], 0)
         self.assertEqual((options["cert"], options["key"], options["client_ca"]),
                          ("server.crt", "server.key", "ca.crt"))
         self.assertEqual(options["tcp_port"], 8443)
@@ -1112,7 +1047,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertTrue(options["probe"])
         self.assertEqual((options["interface"], options["capture"]), ("eth1", "lab.pcap"))
 
-    def test_master_runs_real_dns_and_tcp_responder_independently(self):
+    def test_master_runs_real_tcp_responder_independently(self):
         monitor = Mock()
         monitor.shutdown_callbacks = []
         done = threading.Event()
@@ -1131,18 +1066,12 @@ class DiagnosticTests(unittest.TestCase):
 
         def create_responder(report, **options):
             options["tcp_port"] = 0
-            responder = responder_type(report, dns_port=0, **options)
+            responder = responder_type(report, **options)
             responders.append(responder)
             return responder
 
         def exercise(connection_loop):
             responder = responders[0]
-            query = DNSRecord.question(sgw_responder.HOSTNAME, "A")
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-                client.settimeout(3)
-                client.sendto(query.pack(), responder.dns_servers[0].server.server_address)
-                response = DNSRecord.parse(client.recvfrom(4096)[0])
-            self.assertEqual(str(response.rr[0].rdata), "127.0.0.1")
             with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
                 client.settimeout(3)
                 client.sendall(b"\x16\x03\x03\x00\x01\x01")
@@ -1159,7 +1088,7 @@ class DiagnosticTests(unittest.TestCase):
                     patch.object(sgw_responder.shutil, "which", return_value="tcpdump"), \
                     patch.object(sgw_responder.subprocess, "Popen", return_value=process), \
                     patch.dict(sys.modules, {"sgw_network_test": None}):
-                result = launcher.main(["--sgw-network", "--local-ip", "127.0.0.1", "--answer-ip", "127.0.0.1",
+                result = launcher.main(["--sgw-network", "--local-ip", "127.0.0.1",
                                         "--sgw-ip", "127.0.0.1", "--capture", capture])
         self.assertEqual(result, 0)
         self.assertEqual(responders[0].listener.fileno(), -1)
@@ -1168,6 +1097,11 @@ class DiagnosticTests(unittest.TestCase):
     def test_master_rejects_conflicting_tls_and_tcp_only_options(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             launcher.main(["--sgw-network", "--tcp-only", "--cert", "server.crt", "--key", "server.key"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_master_rejects_package_port_in_standalone_doip_mode(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            launcher.main(["--mode", "doip-check", "--sgw-transfer-port", "5001"])
         self.assertEqual(error.exception.code, 2)
 
     def test_master_does_not_run_tbm_if_responder_fails(self):
@@ -1242,8 +1176,8 @@ class DiagnosticTests(unittest.TestCase):
                 patch.object(server_com, "heartbeat"):
             server_com.initialize(monitor, simulate_transfer=True)
             responder = sgw_responder.SgwResponder(
-                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
-                dns_port=0, tcp_port=0, receive_dir=directory,
+                Mock(), local_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                tcp_port=0, receive_dir=directory,
                 on_file_received=server_com.receive_manifest,
             )
             # Old files must not be used to unlock a new session.
@@ -1309,7 +1243,7 @@ class DiagnosticTests(unittest.TestCase):
                         heartbeat(ws)
                     sleep.assert_called_once_with(30)
                 self.assertEqual(json.loads(ws.send.call_args.args[0]), {
-                    "type": "heartbeat", "vin": vin, "inventory": expected_inventory,
+                    "type": "heartbeat", "vin": vin,
                 })
             finally:
                 stopped.set()
@@ -1365,7 +1299,7 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(result["status"], "received")
             response.raise_for_status.assert_called_once()
 
-    def test_package_campaign_acknowledges_name_without_download_or_flashing(self):
+    def test_package_campaign_delegates_to_sgw_transfer_without_legacy_download(self):
         for target in ("SGW", "SPAAK", "BOTH"):
             with self.subTest(target=target):
                 campaign = {
@@ -1374,15 +1308,14 @@ class DiagnosticTests(unittest.TestCase):
                 }
                 ws = Mock()
                 with patch.object(server_com, "VIN", "VH_TEST"), \
+                        patch.object(server_com.package_transfer, "run") as run, \
                         patch.object(server_com.campaign_control, "download") as download, \
                         patch.object(server_com, "transfer_firmware_to_sgw") as transfer:
                     server_com.on_message(ws, json.dumps(campaign), campaign_worker=True)
                 download.assert_not_called()
                 transfer.assert_not_called()
-                self.assertEqual([json.loads(call.args[0]) for call in ws.send.call_args_list], [{
-                    "type": "campaign_ack", "vin": "VH_TEST", "campaign_id": "package-1",
-                    "package_name": "SGW_SPAAK_Package"
-                }])
+                run.assert_called_once_with(ws, campaign, "VH_TEST", simulate=not server_com.transfer_enabled)
+                ws.send.assert_not_called()
 
     def test_campaign_verifies_and_transfers_firmware(self):
         content = b"verified firmware"
@@ -1407,7 +1340,7 @@ class DiagnosticTests(unittest.TestCase):
         messages = [json.loads(call.args[0]) for call in ws.send.call_args_list]
         self.assertEqual(messages[0]["type"], "campaign_ack")
         self.assertEqual(messages[-1]["type"], "completed")
-        self.assertEqual(messages[-1]["sgw_version"], "2.0")
+        self.assertFalse(any("version" in field for field in messages[-1]))
 
     def test_campaign_checksum_failure_does_not_transfer(self):
         campaign = {

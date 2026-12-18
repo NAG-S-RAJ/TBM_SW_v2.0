@@ -12,6 +12,9 @@ import os
 from pathlib import Path
 from .sgw_com import transfer_firmware_to_sgw
 from .manifest_decoder import HW_FIELDS, SW_FIELDS, ManifestField, decode_manifest
+from .package_transfer import PackageTransfer
+
+package_transfer = PackageTransfer()
 
 
 # ============================================================
@@ -34,9 +37,10 @@ rejected = False
 
 def initialize(client_monitor, simulate_transfer=False):
     """Start a fresh manifest-gated session without a generated vehicle identity."""
-    global monitor, VIN, transfer_enabled, approved, rejected
+    global monitor, VIN, transfer_enabled, approved, rejected, package_transfer
 
     monitor = client_monitor
+    package_transfer = PackageTransfer()
     # Simulation preserves cloud campaign flow but deliberately skips physical SGW transfer.
     transfer_enabled = not simulate_transfer
     VIN = ""
@@ -66,7 +70,7 @@ def receive_manifest(name: str, path: Path) -> None:
         if not vin or not vin.isascii() or not vin.isalnum():
             raise ValueError("HW manifest VIN must contain nonempty ASCII letters and digits")
     decoded_manifests[name] = decoded
-    monitor.log("TBM", f"Decoded {name}: {json.dumps(decoded, ensure_ascii=True)}")
+    monitor.log("TBM", f"Decoded {name}")
     if name == "sw-manifest":
         VIN = decoded_manifests["hw-manifest"]["vin"]["ansi"].rstrip("\x00 ")
         monitor.vin = VIN
@@ -95,16 +99,16 @@ def heartbeat(ws):
 
             if approved:
 
+                package_transfer.flush_reports(replay=True)
                 ws.send(
                     json.dumps({
                         "type": "heartbeat",
                         "vin": VIN,
-                        "inventory": inventory_details(),
                     })
                 )
 
-        except Exception:
-
+        except Exception as error:
+            print("Heartbeat stopped:", str(error)[:160])
             break
 
         time.sleep(30)  # Server heartbeat cadence.
@@ -174,13 +178,18 @@ def on_message(ws, message, campaign_worker=False):
 
     if not campaign_worker:
         print(
-            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] SERVER RX: {message}",
+            f"[SERVER] Message received ({len(message)} bytes)",
             flush=True,
         )
 
     try:
 
         data = json.loads(message)
+        if not isinstance(data, dict):
+            raise ValueError("Expected a server JSON object")
+        if data.get("type") == "report_ack":
+            package_transfer.acknowledge(data.get("message_id"))
+            return
         if data.get("type") == "stop_campaign":
             campaign_control.stop(data["campaign_id"])
             return
@@ -189,10 +198,8 @@ def on_message(ws, message, campaign_worker=False):
             campaign_control.start(ws, data, lambda worker_ws: on_message(worker_ws, message, True))  # Mark worker messages to avoid spawning another worker.
             return
 
-    except json.JSONDecodeError:
-
-        print("Invalid JSON received:")
-        print(message)
+    except (ValueError, KeyError) as error:
+        print("Invalid server message:", str(error)[:160])
 
         return
 
@@ -248,6 +255,8 @@ def on_message(ws, message, campaign_worker=False):
 
         # Heartbeats are withheld until operator approval so the server cannot treat a pending VIN as online.
         approved = True
+        package_transfer.reconnect(ws, VIN)
+        package_transfer.start_idle()
 
         print(
             "\nVEHICLE CONNECTION APPROVED"
@@ -291,6 +300,10 @@ def on_message(ws, message, campaign_worker=False):
     # CAMPAIGN
     # --------------------------------------------------------
 
+    elif msg_type == "campaign_available" and data.get("campaignAvailable") is False:
+        if approved:
+            package_transfer.notify_idle()
+
     elif msg_type == "campaign":
 
         print("\nCampaign received")
@@ -313,12 +326,7 @@ def on_message(ws, message, campaign_worker=False):
             package_name = data["package_name"]
             if not isinstance(package_name, str) or not package_name.strip() or target_ecu not in ("SGW", "SPAAK", "BOTH"):
                 raise ValueError("Package campaigns require a folder name and SGW, SPAAK, or BOTH target")
-            print("Package folder :", package_name)
-            print("Acknowledging receipt only; no download or flashing.")
-            ws.send(json.dumps({
-                "type": "campaign_ack", "vin": VIN, "campaign_id": campaign_id,
-                "package_name": package_name
-            }))
+            package_transfer.run(ws, data, VIN, simulate=not transfer_enabled)
             return
 
         # ----------------------------------------------------
@@ -525,36 +533,6 @@ def on_message(ws, message, campaign_worker=False):
 
                 "target_ecu": target_ecu
             }
-
-            if target_ecu == "SGW":
-
-                completed[
-                    "sgw_version"
-                ] = data[
-                    "sgw_target_version"
-                ]
-
-            elif target_ecu == "SPAAK":
-
-                completed[
-                    "spaak_version"
-                ] = data[
-                    "spaak_target_version"
-                ]
-
-            else:
-
-                completed[
-                    "sgw_version"
-                ] = data[
-                    "sgw_target_version"
-                ]
-
-                completed[
-                    "spaak_version"
-                ] = data[
-                    "spaak_target_version"
-                ]
 
             ws.send(
                 json.dumps(completed)

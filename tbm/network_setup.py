@@ -2,10 +2,8 @@
 
 import json
 import os
-import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 
@@ -15,17 +13,6 @@ TBM_ADDRESS = "192.168.4.35/24"
 TBM_MAC = "ec:fa:03:00:c6:11"
 SGW_ADDRESS = "192.168.4.112"
 SGW_MAC = "ec:fa:03:00:cb:11"
-
-# Processes to kill before network setup to prevent conflicts
-CONFLICTING_PROCESSES = [
-    "dnsmq",           # DNS masquerader
-    "dnsmasq",         # DHCP/DNS server
-    "named",           # BIND DNS
-    "systemd-resolved", # systemd resolver
-    "dhcpcd",          # DHCP client
-    "wpa_supplicant",  # WiFi connection
-]
-
 
 def is_raspberry_pi():
     if not sys.platform.startswith("linux"):
@@ -46,40 +33,6 @@ def _run(*command):
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{command[0]} timed out") from exc
     return result.stdout.strip()
-
-
-def _kill_conflicting_processes(report):
-    """Kill processes that would interfere with network setup."""
-    # First, try to stop systemd services (they auto-restart after SIGTERM)
-    systemd_services = ["systemd-resolved", "dnsmasq"]
-    for service_name in systemd_services:
-        try:
-            subprocess.run(["systemctl", "stop", service_name], 
-                          capture_output=True, text=True, timeout=5)
-            report(f"Stopped systemd service: {service_name}")
-        except Exception as exc:
-            report(f"WARNING: Could not stop {service_name}: {exc}")
-    
-    # Kill remaining processes
-    for process_name in CONFLICTING_PROCESSES:
-        try:
-            result = subprocess.run(["pgrep", "-f", process_name], capture_output=True, text=True, timeout=5)
-            if result.returncode == 0:
-                pids = result.stdout.strip().split("\n")
-                for pid in pids:
-                    if pid and pid.isdigit():
-                        try:
-                            os.kill(int(pid), signal.SIGTERM)
-                            report(f"Terminated {process_name} (PID {pid})")
-                            time.sleep(0.5)
-                        except ProcessLookupError:
-                            pass
-                        except OSError as exc:
-                            report(f"WARNING: Failed to kill {process_name} (PID {pid}): {exc}")
-        except subprocess.TimeoutExpired:
-            report(f"WARNING: pgrep {process_name} timed out")
-        except Exception as exc:
-            report(f"WARNING: Could not check for {process_name}: {exc}")
 
 
 def _profile_value(field):
@@ -126,11 +79,6 @@ def configure_network(report, local_ip=None, sgw_ip=None):
         raise RuntimeError(f"Interface {INTERFACE} not found; available interfaces: "
                           "run 'ip link show' or use --interface to specify a different interface")
     
-    report("Killing conflicting network processes...")
-    _kill_conflicting_processes(report)
-    report("Waiting for processes to terminate and release network resources...")
-    time.sleep(5)  # Increased from 1 second to allow proper cleanup
-
     active = _run("nmcli", "--escape", "no", "-g", "GENERAL.CONNECTION", "device", "show", INTERFACE)
     if active not in ("", "--", PROFILE):
         raise RuntimeError(f"{INTERFACE} is using {active!r}, not {PROFILE!r}; refusing to replace it")
@@ -139,22 +87,40 @@ def configure_network(report, local_ip=None, sgw_ip=None):
     addresses = _profile_value("ipv4.addresses")
     mac = _profile_value("802-3-ethernet.cloned-mac-address")
     changed = (method != "manual" or addresses != tbm_address or mac.lower() != TBM_MAC)
-    if changed:
-        report(f"Updating NetworkManager profile {PROFILE!r}; existing IPv4 addresses will be replaced")
-        _run("nmcli", "connection", "modify", "id", PROFILE,
-             "ipv4.method", "manual", "ipv4.addresses", tbm_address,
-             "802-3-ethernet.cloned-mac-address", TBM_MAC)
+    activated = False
+    try:
+        if changed:
+            report(f"Updating NetworkManager profile {PROFILE!r}; existing IPv4 addresses will be replaced")
+            _run("nmcli", "connection", "modify", "id", PROFILE,
+                 "ipv4.method", "manual", "ipv4.addresses", tbm_address,
+                 "802-3-ethernet.cloned-mac-address", TBM_MAC)
 
-    if changed or active != PROFILE or not _live_configuration_matches(tbm_address):
-        report(f"Reactivating {PROFILE!r} on {INTERFACE}; the connection may briefly drop")
-        _run("nmcli", "connection", "up", "id", PROFILE, "ifname", INTERFACE)
-        if not _live_configuration_matches(tbm_address):
-            raise RuntimeError(f"{INTERFACE} does not have {tbm_address} and MAC {TBM_MAC} after activation")
+        if changed or active != PROFILE or not _live_configuration_matches(tbm_address):
+            report(f"Reactivating {PROFILE!r} on {INTERFACE}; the connection may briefly drop")
+            _run("nmcli", "connection", "up", "id", PROFILE, "ifname", INTERFACE)
+            activated = True
+            if not _live_configuration_matches(tbm_address):
+                raise RuntimeError(f"{INTERFACE} does not have {tbm_address} and MAC {TBM_MAC} after activation")
 
-    route = _ip_data("route", "get", sgw_address)
-    if route.get("dev") != INTERFACE or route.get("gateway"):
-        raise RuntimeError(f"SGW {sgw_address} is not directly routed through {INTERFACE}")
-    _run("ip", "neigh", "replace", sgw_address, "lladdr", SGW_MAC, "nud", "permanent", "dev", INTERFACE)
+        route = _ip_data("route", "get", sgw_address)
+        if route.get("dev") != INTERFACE or route.get("gateway"):
+            raise RuntimeError(f"SGW {sgw_address} is not directly routed through {INTERFACE}")
+        _run("ip", "neigh", "replace", sgw_address, "lladdr", SGW_MAC, "nud", "permanent", "dev", INTERFACE)
+    except (OSError, RuntimeError) as error:
+        if changed or activated:
+            try:
+                if activated and active != PROFILE:
+                    _run("nmcli", "connection", "down", "id", PROFILE)
+                if changed:
+                    _run("nmcli", "connection", "modify", "id", PROFILE,
+                         "ipv4.method", method, "ipv4.addresses", addresses,
+                         "802-3-ethernet.cloned-mac-address", mac)
+                if active == PROFILE:
+                    _run("nmcli", "connection", "up", "id", PROFILE, "ifname", INTERFACE)
+                report("Network setup failed; previous profile settings restored")
+            except (OSError, RuntimeError) as rollback_error:
+                raise RuntimeError(f"{error}; profile rollback also failed: {rollback_error}") from error
+        raise
     report(f"SGW network ready: {INTERFACE} {tbm_address} ({TBM_MAC}); "
            f"neighbor {sgw_address} ({SGW_MAC})")
     
@@ -167,5 +133,5 @@ def configure_network(report, local_ip=None, sgw_ip=None):
         else:
             report(f"WARNING: SGW {sgw_address} did not respond to ping; "
                   f"verify network cable and SGW firmware is running")
-    except Exception as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         report(f"WARNING: Could not ping SGW: {exc}")

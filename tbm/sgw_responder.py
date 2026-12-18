@@ -1,4 +1,4 @@
-"""TBM-owned SGW DNS and TCP test responder for an isolated lab."""
+"""TBM-owned SGW TCP/TLS receiver for an isolated lab."""
 
 import os
 import shutil
@@ -7,66 +7,32 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
-from dnslib import A, QTYPE, RCODE, RR
-from dnslib.server import DNSLogger, DNSServer
-
 from .output_paths import MANIFEST_DIR, ensure_output_dir, set_file_owner
+from .package_transfer import receive_json
 
 
-HOSTNAME = "certmanager.stage.nafta.fcagsdp.com"
-DNS_IP = "192.168.4.35"
-ANSWER_IP = "10.187.104.92"
+LOCAL_IP = "192.168.4.35"
 SGW_IP = "192.168.4.112"
-DNS_TTL = 300
 TCP_PORT = 5000
-
-
-class SgwDNSResolver:
-    """Answer the SGW's configured hostname with the captured DNS response fields."""
-
-    def __init__(self, answer_ip, report, hostname=HOSTNAME, records=None, ttl=DNS_TTL):
-        self.records = {hostname.lower().rstrip("."): answer_ip}
-        self.records.update(records or {})
-        self.ttl = ttl
-        self.report = report
-
-    def resolve(self, request, handler):
-        response = request.reply(ra=1, aa=0)
-        question = request.q
-        name = str(question.qname).rstrip(".").lower()
-        if name not in self.records or question.qclass != 1:
-            response.header.rcode = RCODE.REFUSED
-            self.report(f"DNS refused query for {name}")
-        elif question.qtype == QTYPE.A:
-            answer_ip = self.records[name]
-            response.add_answer(RR(question.qname, QTYPE.A, rclass=1,
-                                   ttl=self.ttl, rdata=A(answer_ip)))
-            self.report(f"DNS reply: {name} -> {answer_ip} (TTL {self.ttl})")
-        else:
-            self.report(f"DNS query for {name}: type {question.qtype}, no answer")
-        return response
+MANIFEST_TIMEOUT_SECONDS = 60
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 
 
 class SgwResponder:
-    """Own the TBM DNS, TCP/TLS, and optional ECU-mapping listeners."""
+    """Own the TBM TCP/TLS and optional ECU-mapping listeners."""
 
-    def __init__(self, report, dns_ip=DNS_IP, answer_ip=ANSWER_IP, endpoint_ip=ANSWER_IP,
-                 sgw_ip=SGW_IP, dns_port=53, tcp_port=TCP_PORT, hostname=HOSTNAME,
-                 records=None, ttl=DNS_TTL, cert=None, key=None, client_ca=None,
+    def __init__(self, report, local_ip=LOCAL_IP, endpoint_ip=None,
+                 sgw_ip=SGW_IP, tcp_port=TCP_PORT, cert=None, key=None, client_ca=None,
                  listen_mapping=False, mapping_port=2100, interface="eth0", capture=None, probe=False,
-                 receive_dir=None, on_file_received=None):
+                 receive_dir=None, on_file_received=None, on_status_received=None):
         self.report = report
-        self.dns_ip = dns_ip
-        self.answer_ip = answer_ip
-        self.endpoint_ip = endpoint_ip
+        self.local_ip = local_ip
+        self.endpoint_ip = local_ip if endpoint_ip is None else endpoint_ip
         self.sgw_ip = sgw_ip
-        self.dns_port = dns_port
         self.tcp_port = tcp_port
-        self.hostname = hostname
-        self.records = records or {}
-        self.ttl = ttl
         self.cert = cert
         self.key = key
         self.client_ca = client_ca
@@ -78,13 +44,13 @@ class SgwResponder:
         self.receive_dir = Path(receive_dir) if receive_dir is not None else MANIFEST_DIR
         self.files_received = 0
         self.on_file_received = on_file_received
+        self.on_status_received = on_status_received
         self.receive_lock = threading.Lock()
         self.capture_process = None
         self.capture_worker = None
         self.probe_worker = None
         self.tls_context = None
         self.stop_event = threading.Event()
-        self.dns_servers = []
         self.listener = None
         self.worker = None
         self.mapping_listener = None
@@ -120,13 +86,13 @@ class SgwResponder:
             if self.listen_mapping:
                 self.mapping_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 self.mapping_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                self.mapping_listener.bind((self.dns_ip, self.mapping_port))
+                self.mapping_listener.bind((self.local_ip, self.mapping_port))
                 self.mapping_listener.listen(10)
                 self.mapping_listener.settimeout(0.5)
             if self.capture is not None:
                 if not shutil.which("tcpdump"):
                     raise OSError("tcpdump not found; install it before starting the SGW responder")
-                capture_filter = f"arp or (host {self.sgw_ip} and (udp port 53 or udp port 13400 or tcp))"
+                capture_filter = f"arp or (host {self.sgw_ip} and (udp port 13400 or tcp))"
                 with self.capture.open("xb") as capture_file:
                     set_file_owner(capture_file)
                     self.capture_process = subprocess.Popen(
@@ -139,16 +105,6 @@ class SgwResponder:
                     pass
                 else:
                     raise OSError(f"tcpdump exited during startup with code {result}")
-            resolver = SgwDNSResolver(self.answer_ip, self.report, self.hostname, self.records, self.ttl)
-            for use_tcp in (False, True):
-                server = DNSServer(resolver, address=self.dns_ip, port=self.dns_port,
-                                   tcp=use_tcp, logger=DNSLogger("error", prefix=False))
-                try:
-                    server.start_thread()
-                except Exception:
-                    server.server.server_close()
-                    raise
-                self.dns_servers.append(server)
             self.worker = threading.Thread(target=self._serve, args=(self.listener, self._observe),
                                            name="tbm-sgw-tcp", daemon=True)
             self.worker.start()
@@ -159,14 +115,13 @@ class SgwResponder:
         except Exception:
             self.stop()
             raise
-        self.report(f"DNS responder ready on {self.dns_ip}:{self.dns_port}: {self.hostname} -> {self.answer_ip}")
         if self.tls_context:
             self.report(f"TLS listener ready on {self.endpoint_ip}:{self.tcp_port}")
         else:
             self.report(f"TCP file receiver ready on {self.endpoint_ip}:{self.tcp_port}; "
                         f"saving to {self.receive_dir}")
         if self.mapping_listener:
-            self.report(f"Mapping observation listener ready on {self.dns_ip}:{self.mapping_port}")
+            self.report(f"Mapping observation listener ready on {self.local_ip}:{self.mapping_port}")
         if self.capture is not None:
             self.report(f"SGW network capture: {self.capture}")
             process = self.capture_process
@@ -191,7 +146,7 @@ class SgwResponder:
     def _probe_port(self, target_port):
         try:
             with socket.create_connection((self.sgw_ip, target_port), timeout=3,
-                                          source_address=(self.dns_ip, 0)):
+                                          source_address=(self.local_ip, 0)):
                 self.report(f"TCP probe {self.sgw_ip}:{target_port}: connected (protocol not tested)")
         except OSError as exc:
             self.report(f"TCP probe {self.sgw_ip}:{target_port}: failed: {exc}")
@@ -261,12 +216,17 @@ class SgwResponder:
                 self.connections.discard(active)
 
     def _receive_file(self, connection):
-        if not self.receive_lock.acquire(blocking=False):
-            self.report("ERROR concurrent manifest transfer rejected; send HW then SW sequentially")
+        control = self.on_file_received is not None and self.files_received >= 2
+        acquired = self.receive_lock.acquire(timeout=10) if control else self.receive_lock.acquire(blocking=False)
+        if not acquired:
+            self.report("ERROR receiver busy; send messages sequentially and wait for TBM to close each connection")
             return
         try:
             if self.on_file_received is not None and self.files_received >= 2:
-                self.report("SGW manifest pair already received; ignoring additional connection")
+                if self.on_status_received is None:
+                    self.report("SGW manifest pair already received; ignoring additional connection")
+                else:
+                    self.on_status_received(receive_json(connection, self.stop_event))
                 return
             self._receive_one_file(connection)
         finally:
@@ -275,12 +235,21 @@ class SgwResponder:
     def _receive_one_file(self, connection):
         connection.settimeout(1)
         temporary_path = None
-        try:
+        deadline = time.monotonic() + MANIFEST_TIMEOUT_SECONDS
+
+        def receive():
             while not self.stop_event.is_set():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Manifest receive deadline exceeded")
                 try:
-                    chunk = connection.recv(65536)
+                    return connection.recv(65536)
                 except socket.timeout:
                     continue
+            return b""
+
+        try:
+            while not self.stop_event.is_set():
+                chunk = receive()
                 if not chunk:
                     if not self.stop_event.is_set():
                         self.report("TCP peer closed without sending file data")
@@ -298,14 +267,11 @@ class SgwResponder:
                     set_file_owner(output)
                     size = 0
                     while not self.stop_event.is_set():
-                        output.write(chunk)
                         size += len(chunk)
-                        while not self.stop_event.is_set():
-                            try:
-                                chunk = connection.recv(65536)
-                                break
-                            except socket.timeout:
-                                continue
+                        if size > MAX_MANIFEST_BYTES:
+                            raise ValueError("Manifest exceeds 16 MiB receive limit")
+                        output.write(chunk)
+                        chunk = receive()
                         if not chunk:
                             break
                     if self.stop_event.is_set():
@@ -360,7 +326,7 @@ class SgwResponder:
                 self.connections.discard(connection)
 
     def stop(self):
-        """Close active connections and stop DNS and TCP workers."""
+        """Close active connections and stop TCP workers."""
         self.stop_event.set()
         if self.listener is not None:
             self.listener.close()
@@ -374,10 +340,6 @@ class SgwResponder:
             except OSError:
                 pass
             connection.close()
-        for server in reversed(self.dns_servers):
-            server.stop()
-            server.server.server_close()
-        self.dns_servers.clear()
         if self.capture_process is not None:
             if self.capture_process.poll() is None:
                 self.capture_process.terminate()
@@ -405,17 +367,3 @@ class SgwResponder:
             handler.join(timeout=2)
             if handler.is_alive():
                 self.report("ERROR SGW connection handler did not stop")
-        
-        # Auto-recover network services that were killed during setup
-        self._restore_network_services()
-    
-    def _restore_network_services(self):
-        """Restart network services that were stopped during network setup."""
-        services_to_restore = ["systemd-resolved", "dnsmasq"]
-        for service_name in services_to_restore:
-            try:
-                subprocess.run(["systemctl", "start", service_name], 
-                             capture_output=True, text=True, timeout=5, check=False)
-                self.report(f"Restored network service: {service_name}")
-            except Exception as exc:
-                self.report(f"WARNING: Could not restore {service_name}: {exc}")

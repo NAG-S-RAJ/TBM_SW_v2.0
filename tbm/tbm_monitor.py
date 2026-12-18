@@ -50,6 +50,22 @@ FORWARDED_SOURCES = ("TBM", "CAPTURE")
 WINDOW_MAX_LINES = 5000
 
 
+def summarize_message(raw):
+    try:
+        message = json.loads(raw)
+    except (ValueError, TypeError):
+        return "Invalid JSON message"
+    if not isinstance(message, dict):
+        return "Invalid message object"
+    fields = ("type", "vin", "campaign_id", "stage", "status", "error_code")
+    summary = " ".join(f"{key}={str(message[key])[:64]}" for key in fields if key in message)
+    report = message.get("report")
+    if isinstance(report, dict):
+        summary += " " + " ".join(f"{key}={str(report[key])[:64]}"
+                                  for key in ("type", "file", "status", "ok", "erc") if key in report)
+    return summary.replace("\n", " ").replace("\r", " ")[:300]
+
+
 class _SyncWebSocketApp:
     """websocket-client style app built on the 'websockets' package, used when websocket-client is missing."""
 
@@ -186,7 +202,7 @@ class TbmMonitor:
 
         class MonitoredWebSocketApp(WebSocketApp):
             def send(self, data, *args, **kwargs):
-                monitor.log("TX -> SERVER", data)
+                monitor.log("TX -> SERVER", summarize_message(data))
                 return super().send(data, *args, **kwargs)
 
             def send_quiet(self, data):
@@ -198,7 +214,7 @@ class TbmMonitor:
             on_open(ws)
 
         def received(ws, message):
-            monitor.log("RX <- SERVER", message)
+            monitor.log("RX <- SERVER", summarize_message(message))
             try:
                 message_type = json.loads(message).get("type")
             except (ValueError, AttributeError):

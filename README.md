@@ -7,14 +7,14 @@ modules, organized by responsibility:
 | --- | --- |
 | `tbm/server_com.py` | Manifest-gated VIN identity, server registration, campaigns, downloads and progress |
 | `tbm/sgw_com.py` | SGW connectivity checks and HTTP firmware transfer |
-| `tbm/sgw_responder.py` | TBM-owned SGW DNS, sequential TCP/TLS manifest reception and optional capture |
+| `tbm/sgw_responder.py` | Sequential TCP/TLS manifest reception, SGW status reports and optional capture |
 | `tbm/campaign_control.py` | Campaign workers, cancellation and downloads |
 | `tbm/tbm_monitor.py` | TBM logging, WebSocket monitoring and packet capture |
 | `tbm/output_paths.py` | Output folders and sudo-user ownership |
 | `tbm/sgw_decoder.py` | Captured Ethernet and diagnostic protocol decoding |
 | `tbm/manifest_decoder.py` | Standalone fixed-offset HW/SW manifest decoder |
 | `tbm/proxy_auth.py` | Windows proxy authentication |
-| `sgw_network_test.py` | Standalone SGW DNS, TCP and TLS diagnostic |
+| `sgw_network_test.py` | Standalone SGW TCP and TLS diagnostic |
 
 The inventory-capable server code is in `FOTA_Server/FOTA_Server_v3.0`.
 
@@ -61,14 +61,14 @@ wired connection to the SGW.
 
 ## Run The TBM
 
-Start the Ethernet TBM with its DNS/TCP manifest receiver:
+Start the Ethernet TBM with its TCP manifest receiver:
 
 ```sh
 sudo .venv/bin/python run.py
 ```
 
 On Raspberry Pi, startup configures the SGW network as described below; use
-`--skip-network-setup` to leave it unchanged. The receiver's DNS and TCP listener
+`--skip-network-setup` to leave it unchanged. The receiver's TCP listener
 addresses must already be assigned to the host (see the network section below).
 The monitor starts packet capture, but no server connection or registration
 occurs until the SGW has sent and the TBM has decoded both manifests:
@@ -90,10 +90,9 @@ manifest connections are ignored for that process session. Server reconnects
 reuse its decoded identity; restart the process to receive a different pair.
 Registration, authentication, and heartbeats all use this same manifest VIN.
 TBM connects to `wss://fota-server-v3-0.onrender.com/ws`.
-After approval, TBM sends application heartbeats every 30 seconds, including
-the VIN and all six inventory fields decoded in this process session. These
-are resent from memory; the SGW does not need to transfer the files again for
-each campaign.
+After approval, TBM sends `{"type":"heartbeat","vin":"<manifest VIN>"}`
+every 30 seconds. Inventory is sent during registration, not in heartbeats.
+SGW/SPAAK software-version fields are no longer sent or configured.
 The decoded fields are also available in `monitor.manifests`. Registration sends
 `type: "register_request"`, `vin`, and an `inventory` object containing the six
 remaining manifest fields. Each field includes `offset`, `length`, `hex`, and
@@ -108,12 +107,103 @@ connection and queued campaign, then sends the campaign. No reconnect is needed.
 Scheduled execution and retries use the same VIN-only match. Other inventory
 parameters are still reported but are not compared or required for dispatch.
 
-Package-name campaigns contain `package_name` (the selected GitHub folder name)
-and `target_ecu` (`SGW`, `SPAAK`, or `BOTH`). TBM prints the selection and sends
-`campaign_ack` with the same package name. It does not download any files,
-contact the SGW firmware receiver, flash an ECU, or report a new version.
-The server records successful **receipt only**, not successful installation.
-This acknowledgement finishes the worker, allowing subsequent campaigns.
+Package campaigns contain `package_name` (the selected GitHub folder name) and
+`target_ecu` (`SGW`, `SPAAK`, or `BOTH`). Provision these nonempty files locally:
+
+```text
+FOTA_DEMO/
+  TBM_SW/
+    TBM_SW_v2.0/
+    Packages/
+      <package_name>/
+        vsp.bin
+        dp.bin
+        sig.bin
+```
+
+`Packages` is inside `TBM_SW`, beside `TBM_SW_v2.0`. The campaign's `package_name`
+must match the subfolder name. GitHub lists folder names only; TBM does not
+download the package. All three files are validated before acknowledgement or
+transfer. Missing folders or files fail the campaign before TBM contacts SGW.
+
+TBM binds its client to `192.168.4.35` with an ephemeral source port and connects
+to the SGW listener `192.168.4.112:5001` (`--sgw-ip` and `--sgw-transfer-port`
+override the destination). It opens and closes **four separate TCP connections**:
+
+1. Campaign JSON: a 4-byte unsigned big-endian UTF-8 byte length, then JSON:
+   `{"type":"campaign_available","campaignAvailable":true,"vspUrl":"tcp://192.168.4.112:5001/vsp.bin","dpUrl":"tcp://192.168.4.112:5001/dp.bin","signatureFileName":"sig.bin"}`.
+2. Raw `vsp.bin`.
+3. Raw `dp.bin`.
+4. Raw `sig.bin`.
+
+The first connection sends a JSON message, **not a JSON file**.
+After it closes, TBM requires both **120 seconds** and a valid VSP request.
+SGW sends `{"type":"file_request","file":"vsp.bin"}` on a new connection to
+TBM port 5000, using the same four-byte big-endian JSON framing. An early VSP
+request is remembered but never bypasses the delay.
+
+After receiving, opening, verifying, and closing VSP, SGW sends
+`{"type":"file_ack","file":"vsp.bin","ok":true,"erc":0}` on a new framed
+connection. Only then may SGW request `dp.bin`. DP and `sig.bin` each require
+their own request, separate raw TBM-to-SGW connection, and positive verification
+ACK. Negative ACK/nonzero ERC stops the flow. Duplicate accepted messages are
+idempotent; premature/out-of-order messages are rejected, not treated as ACKs.
+SGW must wait for TBM to close each callback connection before sending the next.
+Requests, verification ACKs, installation reports, and each file transfer have
+600-second deadlines. Cancellation remains active throughout.
+Each socket `sendall` call contains at most **256 bytes**, including framed JSON
+and raw file data; the final chunk can be shorter. TCP can combine or split
+these writes, so this is not a TCP packet-size guarantee or a rate limit.
+
+The URLs identify the SGW receiving endpoint, not a TBM download server.
+File connections have **no length prefix**; EOF delimits each file, in that
+fixed order. No start-install message or installation time is sent by this flow.
+
+After the manifest pair, SGW reports to the existing TBM `192.168.4.35:5000`
+listener, one length-prefixed UTF-8 JSON frame per connection:
+
+```json
+{"type":"campaign_status","status":"installed","erc":0}
+```
+
+The agreed temporary statuses are `received`, `installing`, `installed`, and
+`failed`; `erc` is an unsigned 32-bit integer. Extra fields are preserved.
+Optional `campaign_id` must match; without it, reports are attributed to the
+sole active campaign, so include it to protect against stale reports. Receivers
+accumulate fragmented reads; invalid/truncated/oversized frames are rejected.
+The TBM relays the unchanged report to the server. Only `installed` with ERC 0
+completes installation, and only after all three verification ACKs.
+`failed` or any nonzero ERC fails the campaign without an unsafe automatic resend.
+Acknowledgement alone never completes installation.
+The worker waits for a terminal report or cancellation/watchdog timeout.
+Package simulation skips physical transfer but never bypasses file-verification
+requirements or produces a successful installation.
+The SQLite journal/outbox at `TBM_SW/State/campaigns.sqlite3` persists reports
+across disconnects/restarts; reports are deleted only after a server `report_ack`.
+Cloud messages carry a unique `message_id` and server-issued `attempt_id`.
+The server acknowledges duplicates/stale attempts without applying them again.
+
+Missing package folder/file, empty/unreadable file, invalid path, and changed
+file produce specific error codes; no SGW connection is opened if precheck fails.
+Initial connection failures receive two bounded backoff retries. Only failures
+known to precede SGW contact are eligible for configured server retries.
+After JSON/partial transfer, timeout, rejection, cancellation, or interruption,
+TBM records a recovery lock and blocks further transfers. Stop cannot abort SGW.
+Manually reset/verify SGW is idle, then restart TBM with `--confirm-sgw-reset`;
+never use this flag without the physical reset/verification. Recreate/re-execute
+the campaign as appropriate. No SGW reset or status-query wire command is invented.
+Do not delete the state database to bypass recovery or lose pending reports.
+
+Manifest reception is bounded to 60 seconds and 16 MiB per file. Network preflight
+refuses other active profiles without terminating shared DHCP/Wi-Fi processes.
+
+Following approval, idle heartbeats receive the server's no-campaign indication.
+After five idle minutes, TBM sends one framed `campaign_available` message with
+`campaignAvailable:false` and all three URL/filename strings empty. It is not
+sent immediately on approval or repeatedly every heartbeat. Activity resets the
+timer; failed notices are logged and retried on subsequent idle heartbeats.
+Recovery locks also block idle notices, so JSON cannot be mistaken for an
+unfinished raw-file transfer by SGW.
 Existing firmware-based campaigns retain their original transfer behavior.
 
 An unregistered
@@ -132,7 +222,9 @@ real-time; search does not remove entries from the saved log or stop forwarding 
 
 `--mode linux` and `--mode windows` still require SGW manifests but
 skip firmware transfer. `--simulate-transfer` also skips transfer in Ethernet
-mode; progress and completion in simulation do not confirm an ECU update.
+mode. Package simulation still requires local files and waits for real SGW
+reports; it never synthesizes installation success. Legacy simulated firmware
+progress/completion does not confirm an ECU update.
 `--mode doip-check` remains a standalone diagnostic and does not register with
 the server or receive manifests.
 
@@ -149,11 +241,11 @@ uses `CAPTURE_INTERFACE` and `SGW_MAC` environment variables when they are set;
 their defaults are `eth0` on Linux or `Ethernet` on Windows, and
 `ec:fa:03:00:cb:11` respectively.
 
-## TBM DNS And TCP Responder
+## TBM TCP Receiver
 
 Use an isolated, authorized test network. The examples below assume the Pi's
 SGW-facing interface is `eth0`, the SGW is `192.168.4.112` with MAC
-`ec:fa:03:00:cb:11`, and the Pi's DNS address is `192.168.4.35` on a `/24`
+`ec:fa:03:00:cb:11`, and the Pi's local address is `192.168.4.35` on a `/24`
 network. Confirm these values and the network prefix for your lab before making
 changes; the commands do not configure the SGW itself.
 
@@ -171,21 +263,31 @@ This setup requires `sudo`, `nmcli`, and `ip`.
 
 Use `--skip-network-setup` to leave the network unchanged, including on a
 different lab setup. On non-Raspberry Pi systems the automatic setup is
-skipped. A custom `--local-ip` or `--sgw-ip` requires `--skip-network-setup`
-on the Pi. `--interface` selects the capture interface and does not change the
+skipped. Custom `--local-ip` and `--sgw-ip` values are applied to automatic setup
+on the Pi; use `--skip-network-setup` when the network is already managed.
+`--interface` selects the capture interface and does not change the
 automatic setup's `eth0` target.
 
-For the configuration above, start the responder with the Pi address as both
-DNS answer and endpoint:
+For the configuration above, start the responder with the Pi's local address:
 
 ```sh
 sudo .venv/bin/python run.py --sgw-responder \
-  --local-ip 192.168.4.35 --answer-ip 192.168.4.35 --endpoint-ip 192.168.4.35
+  --local-ip 192.168.4.35
 ```
 
-The responder otherwise defaults to `10.187.104.92` for the answer and TCP
-endpoint. Automatic network setup does not assign that address. To use it,
-configure it separately and ensure the SGW has a route to it.
+These addresses are also the defaults, so ordinary `run.py` startup needs no
+address overrides. The file-transfer connection matches the SGW configuration:
+
+```text
+SGW 192.168.4.112:5001 -> TBM 192.168.4.35:5000 (TCP)
+```
+
+Port `5001` is bound by the SGW client. TBM listens on port `5000` and replies
+on the accepted TCP connection to the SGW's source port. TBM does not need a
+second listener on `5001`; it accepts connections from the configured SGW IP
+without restricting its source port. The previous `10.187.104.92` lab endpoint
+is still usable through an explicit `--endpoint-ip` override,
+provided that address is assigned to the Pi and the SGW can route to it.
 
 For manual setup, use `--skip-network-setup` and follow these steps:
 
@@ -197,18 +299,16 @@ For manual setup, use `--skip-network-setup` and follow these steps:
 	ip neigh show 192.168.4.112 dev eth0
 	```
 
-2. Confirm both Pi addresses are unused by other devices. If they are not
-	already assigned to the Pi, add them temporarily. Use the correct prefix for
+2. Confirm the Pi address is unused by other devices. If it is not
+	already assigned to the Pi, add it temporarily. Use the correct prefix for
 	your lab in place of `/24` if needed:
 
 	```sh
 	sudo ip addr add 192.168.4.35/24 dev eth0
-	sudo ip addr add 10.187.104.92/32 dev eth0
 	```
 
-	Run only the commands for addresses that are missing. The SGW must use
-	`192.168.4.35` as its DNS server and have a route to `10.187.104.92` via
-	the Pi; DNS answers alone do not set up routing.
+	Run the command only if the address is missing. The SGW must connect
+	directly to `192.168.4.35:5000` as its file-transfer target.
 
 3. If a static ARP entry is needed and no entry already exists, first confirm
 	the SGW is directly reachable on `eth0` and its MAC is correct, then add it:
@@ -219,7 +319,7 @@ For manual setup, use `--skip-network-setup` and follow these steps:
 	```
 
 	This only maps the SGW IP to its MAC on the Pi; it does not assign an IP
-	to the SGW or change DNS ports. If an entry already exists, inspect it rather
+	to the SGW. If an entry already exists, inspect it rather
 	than overwriting it. The Pi addresses and neighbor entry are temporary and
 	may need to be restored after reboot or network reconfiguration.
 
@@ -230,29 +330,26 @@ For manual setup, use `--skip-network-setup` and follow these steps:
 	sudo .venv/bin/python run.py --skip-network-setup --sgw-responder
 	```
 
-	Check for `DNS responder ready` and `TCP file receiver ready`. If a port is
+	Check for `TCP file receiver ready`. If a port is
 	already in use, inspect its owner with `sudo ss -ltnup` before stopping it.
 
 The default addresses and ports are:
 
 | Traffic | Direction | Source | Destination |
 | --- | --- | --- | --- |
-| DNS query | SGW to Pi | `192.168.4.112`, SGW-selected UDP/TCP port | `192.168.4.35:53` UDP/TCP |
-| DNS reply | Pi to SGW | `192.168.4.35:53` UDP/TCP | SGW query source IP and port |
-| TCP/TLS | SGW to Pi | `192.168.4.112`, SGW-selected TCP port | `10.187.104.92:5000` TCP |
+| Manifest file transfer | SGW to Pi | `192.168.4.112:5001` TCP | `192.168.4.35:5000` TCP |
+| Package JSON, VSP, DP, signature | Pi to SGW | `192.168.4.35`, ephemeral TCP port | `192.168.4.112:5001` TCP |
+| Framed installation/ERC report | SGW to Pi | SGW-selected TCP port | `192.168.4.35:5000` TCP |
 | Mapping observation, optional | SGW to Pi | SGW-selected TCP port | `192.168.4.35:2100` TCP |
 | DoIP check, optional | Pi to SGW | Pi-selected TCP/UDP port | `192.168.4.112:13400` TCP/UDP |
-| Firmware upload | Pi to SGW | Pi-selected TCP port | `192.168.4.112:8001` TCP |
+| Legacy firmware upload | Pi to SGW | Pi-selected TCP port | `192.168.4.112:8001` TCP |
 
-In the observed capture the SGW used UDP source port `127` for DNS, so the
-reply went from port `53` to port `127`; the responder replies to the actual
-query source port rather than forcing `127`. Optional probes target SGW TCP
-ports `13400`, `2100`, and `443`.
-
-The TBM responds to `certmanager.stage.nafta.fcagsdp.com` with `10.187.104.92`,
-TTL 300, and the sample DNS flags. It listens on `10.187.104.92:5000`; Linux
-performs the TCP handshake. The SGW must connect to port 5000; DNS does not
-change the destination port. Use `--tls-port 443` if the SGW expects port 443.
+The TBM listens directly on `192.168.4.35:5000`; Linux performs the TCP handshake.
+No DNS server or port-53 listener is started, and TBM does not stop or restart
+system DNS services. The removed `--hostname`, `--answer-ip`, `--record`,
+`--dns-ttl`, and `--sample-dns-flags` options are no longer accepted by either
+launcher. Configure SGW to use the TBM IP directly.
+Use `--tls-port 443` if the SGW expects port 443.
 Without a certificate, the responder waits for a raw file from the configured
 SGW IP. Send one file per TCP connection and close the sending side after the
 last byte; the TBM saves files in `TBM_SW/Manifests` beside this version folder,
@@ -275,13 +372,14 @@ filename; `--capture` requests this capture at an explicit path. This extra
 capture requires `tcpdump`. Without either option, the TBM monitor still keeps
 its own platform-specific capture and log.
 Stopping the TBM stops the responder and both captures.
-Use `--local-ip`, `--answer-ip`, `--endpoint-ip`, and `--sgw-ip` for lab overrides;
+Use `--local-ip`, `--endpoint-ip`, and `--sgw-ip` for lab overrides;
 they no longer require a separate responder flag. A listener
 address must be assigned to the Pi before starting; a missing address, port
 conflict, or insufficient permission causes startup to fail.
 
-Optional responder settings include `--hostname`, `--record HOSTNAME=IP`,
-`--dns-ttl`, `--interface`, `--capture`, `--tls-port`, `--listen-mapping`, and
+`--local-ip` sets the local source address and, unless `--endpoint-ip` overrides
+it, the TCP receiver address. Optional responder settings include
+`--interface`, `--capture`, `--tls-port`, `--sgw-transfer-port`, `--listen-mapping`, and
 `--probe`. Port probes actively connect to SGW ports 13400, 2100 and 443 and
 are disabled unless requested. The mapping listener observes incoming data on
 port 2100 but does not implement or reply using the ECU-mapping protocol.
@@ -294,9 +392,6 @@ With certificates, the TBM receives the same raw manifest bytes over TLS,
 one file per TLS connection; it is not an HTTP/FMA upload API. The standalone
 diagnostic retains its HTTP observation behavior. Do not combine certificate
 options with `--tcp-only`.
-The responder only answers the configured hostnames; although its sample DNS
-flags advertise recursion, it does not resolve other names recursively. DNS
-answers do not configure a route to the returned address.
 
 After a manual setup, stop the TBM and remove only the temporary entries you
 added for this test. These commands do not undo persistent NetworkManager
@@ -304,49 +399,40 @@ settings:
 
 ```sh
 sudo ip neigh del 192.168.4.112 dev eth0
-sudo ip addr del 10.187.104.92/32 dev eth0
 sudo ip addr del 192.168.4.35/24 dev eth0
 ```
 
 ## Standalone SGW Diagnostic
 
-The SGW diagnostic is independent of the TBM and uses a separate dependency
-file. Install its Python dependency when using `--sample-dns-flags`:
-
-```sh
-.venv/bin/python -m pip install -r sgw_requirements.txt
-```
+The SGW diagnostic is independent of the TBM and uses only the Python standard
+library plus the system `tcpdump` program. It does not provide a DNS service.
 
 Run the diagnostic separately on an isolated, authorized test network:
 
 ```sh
 sudo .venv/bin/python sgw_network_test.py \
-	--hostname certmanager.stage.nafta.fcagsdp.com \
-	--answer-ip 10.187.104.92 --sample-dns-flags --dns-ttl 300 \
+	--tcp-only --tls-port 5000 \
 	--capture sgw-network-test.pcap
 ```
 
-The diagnostic requires `tcpdump`, an available port 53, and the configured Pi
+The diagnostic requires `tcpdump`, an available TCP listener port, and the configured Pi
 Ethernet address. It saves its own packet capture. The TBM monitor separately
 captures and logs traffic; stopping either process does not stop the other. Do
 not start both responders on the same addresses and ports at the same time.
 
 Use `--cert` and `--key` with a server certificate trusted by the SGW to enable
-the optional port 443 TLS listener. The returned DNS address must lead to the
-listener for the SGW to reach it. DNS answers do not provide routing. The SGW
-network service is a test responder, not a recursive DNS server or an FMA API.
+the optional port 443 TLS listener. SGW must connect directly to the configured
+listener IP and port. The SGW network service is a test responder, not an FMA API.
 DoIP routing activation and ECU mapping are not implemented. The Ethernet TBM's
 existing firmware upload still requires a compatible receiver at port 8001.
 
-To observe the TCP handshake while retaining the sample DNS answer, first ensure
+To observe the TCP handshake using an alternative lab address, first ensure
 `10.187.104.92` is not used by another device and that the network is isolated.
 Temporarily assign it to the Pi, then start the TCP-only listener:
 
 ```sh
 sudo ip addr add 10.187.104.92/32 dev eth0
 sudo .venv/bin/python sgw_network_test.py \
-	--hostname certmanager.stage.nafta.fcagsdp.com \
-	--answer-ip 10.187.104.92 --sample-dns-flags --dns-ttl 300 \
 	--tcp-only --endpoint-ip 10.187.104.92 --capture sgw-tcp-test.pcap
 ```
 
